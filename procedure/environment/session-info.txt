@@ -1,0 +1,52 @@
+R version 4.3.0 (2023-04-21)
+Platform: aarch64-apple-darwin20 (64-bit)
+Running under: macOS 15.6.1
+
+Matrix products: default
+BLAS:   /Library/Frameworks/R.framework/Versions/4.3-arm64/Resources/lib/libRblas.0.dylib 
+LAPACK: /Library/Frameworks/R.framework/Versions/4.3-arm64/Resources/lib/libRlapack.dylib;  LAPACK version 3.11.0
+
+locale:
+[1] C.UTF-8/C.UTF-8/C.UTF-8/C/C.UTF-8/C.UTF-8
+
+time zone: Asia/Shanghai
+tzcode source: internal
+
+attached base packages:
+[1] stats     graphics  grDevices utils     datasets  methods   base     
+
+other attached packages:
+ [1] dendextend_1.19.0     cowplot_1.1.1         ggrepel_0.9.3        
+ [4] sna_2.8               network_1.19.0        statnet.common_4.12.0
+ [7] vegan_2.6-4           lattice_0.21-8        permute_0.9-7        
+[10] ecodist_2.1.3         ggcorrplot_0.1.4      kableExtra_1.4.0     
+[13] knitr_1.50            here_1.0.1            mgcv_1.8-42          
+[16] nlme_3.1-162          e1071_1.7-16          xgboost_1.7.10.1     
+[19] randomForest_4.7-1.2  glmnet_4.1-8          Matrix_1.6-1.1       
+[22] ggplot2_3.5.2         spdep_1.3-6           spData_2.3.3         
+[25] sf_1.0-21             purrr_1.0.4           tidyr_1.3.1          
+[28] dplyr_1.1.4           tibble_3.2.1          svglite_2.1.1        
+[31] rmarkdown_2.22       
+
+loaded via a namespace (and not attached):
+ [1] tidyselect_1.2.1   viridisLite_0.4.2  farver_2.1.1       viridis_0.6.4     
+ [5] fastmap_1.1.1      digest_0.6.31      lifecycle_1.0.4    cluster_2.1.4     
+ [9] survival_3.5-5     magrittr_2.0.3     compiler_4.3.0     rlang_1.1.6       
+[13] tools_4.3.0        igraph_2.1.4       utf8_1.2.3         data.table_1.17.8 
+[17] sp_1.6-1           classInt_0.4-9     xml2_1.3.4         RColorBrewer_1.1-3
+[21] KernSmooth_2.23-20 withr_2.5.0        grid_4.3.0         fansi_1.0.4       
+[25] scales_1.4.0       iterators_1.0.14   MASS_7.3-58.4      dichromat_2.0-0.1 
+[29] cli_3.6.5          generics_0.1.3     rstudioapi_0.17.1  DBI_1.1.3         
+[33] proxy_0.4-27       stringr_1.5.0      splines_4.3.0      parallel_4.3.0    
+[37] s2_1.1.4           vctrs_0.6.5        boot_1.3-28.1      jsonlite_1.8.5    
+[41] systemfonts_1.2.3  foreach_1.5.2      units_0.8-2        glue_1.6.2        
+[45] codetools_0.2-19   stringi_1.7.12     shape_1.4.6        gtable_0.3.6      
+[49] deldir_1.0-9       pillar_1.9.0       htmltools_0.5.8.1  R6_2.5.1          
+[53] wk_0.7.3           rprojroot_2.0.4    evaluate_0.21      class_7.3-21      
+[57] Rcpp_1.0.10        gridExtra_2.3      coda_0.19-4        xfun_0.52         
+[61] pkgconfig_2.0.3   
+          GEOS           GDAL         proj.4 GDAL_with_GEOS     USE_PROJ_H 
+      "3.13.0"        "3.8.5"        "9.5.1"         "true"         "true" 
+          PROJ 
+       "9.5.1" 
+[1] ‘3.6.3’

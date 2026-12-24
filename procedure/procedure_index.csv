@@ -1,7 +1,14 @@
 path,name,purpose
-environment,readme.md,set up computational environment
-code,script1.R,download and preprocess data
-protocol,survey_irb.pdf,Institutional review board protocol for survey sampling and instrument
-protocol,mapworkshop.pdf,participatory mapping workshop protocol
-code,script2.R,run analysis
-code,script3.R,generate visualizations for results
+environment,readme.md,"Set up R, Pandoc and optional Python workflows."
+environment,session-info.txt,"Record R platform, packages, Pandoc and spatial library versions."
+environment,R-packages.csv,Record package versions in dependency order.
+environment,restore.R,Check installed versions or install requested versions with --install.
+environment,requirements.txt,Pin Python packages for offline preparation.
+code,00a-VectorData.ipynb,Optional. Save refreshed vector extracts as source_ CSVs in data/scratch/tables.
+code,00b-RasterData.ipynb,Optional. Export four winter Landsat measures and six NLCD tract summaries via Earth Engine.
+code,00c-PrepareWinter.ipynb,Verify or recreate PA_Winter and the study geometry from public inputs using only winter Landsat files.
+code,run.R,"Render and index scratch reports, working tables and plots. Copy only publication tables to results."
+code,01-methods.Rmd,"Prepare 18 criteria, rank tracts with 37 methods and report method counts by tradition."
+code,02-rq1.Rmd,RQ1. Compare design and ranking distances. Publish Table 2 and Tables S5–S6.
+code,03-rq2.Rmd,RQ2. Map priority and disagreement. Publish Table S7 and save the tract summary in scratch for RQ3.
+code,04-rq3.Rmd,RQ3. Read the RQ2 scratch summary and compare selections. Publish Tables S8–S10 including both S10 panels.

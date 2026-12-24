@@ -1,0 +1,5 @@
+# Offline preparation notebook, Python 3.10
+numpy==1.26.4
+pandas==2.2.3
+pyproj==3.6.1
+shapely==2.0.1
