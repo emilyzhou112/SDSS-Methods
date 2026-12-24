@@ -1,0 +1,896 @@
+---
+title: "RQ1 | Method-Space Distance and Ranking Divergence"
+author: "Emily Zhou and Peter Kedron"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    code_folding: show
+    highlight: haddock
+    theme: lumen
+    toc: yes
+    toc_depth: 4
+    toc_float: yes
+    mathjax: null
+    pandoc_args: ["--mathml"]
+urlcolor: blue
+editor_options:
+  markdown:
+    wrap: sentence
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = TRUE, error = FALSE, message = FALSE)
+```
+
+# Settings
+
+```{r packages}
+
+# global options
+options(scipen = 999)
+
+library(here)
+library(dplyr)
+library(tidyr)
+library(purrr)
+library(ggplot2)
+library(knitr)
+library(kableExtra)
+library(ggcorrplot)
+library(ecodist)
+library(vegan)
+library(sna)
+library(ggrepel)
+
+here::i_am("procedure/code/02-rq1.Rmd")
+data_dir <- here("data", "derived", "public")
+out_dir <- here("data", "scratch", "tables")
+publication_dir <- here("results", "tables")
+dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
+dir.create(publication_dir, recursive = TRUE, showWarnings = FALSE)
+plot_dir <- here("data", "scratch", "plots")
+dir.create(plot_dir, recursive = TRUE, showWarnings = FALSE)
+
+themeGrid <- theme_bw() +
+  theme(plot.subtitle = element_text(size = 12, face = "italic"),
+        plot.title = element_text(size = 14, face = "bold"),
+        axis.text.x = element_text(size = 8),
+        axis.text.y = element_text(size = 8),
+        panel.background = element_blank(),
+        panel.border = element_rect(color = "gray", fill = NA, linewidth = 0.8))
+
+# Theme for figures used in the paper: no titles, small text
+themePaper <- theme_bw() +
+  theme(panel.grid.minor = element_blank(),
+        panel.border = element_rect(colour = "gray", fill = NA, linewidth = 0.8),
+        axis.title = element_text(size = 8), axis.text = element_text(size = 7),
+        legend.text = element_text(size = 7), strip.text = element_text(size = 7))
+
+# Report very small p-values as "< 0.001" rather than as a long string of zeros; missing as a dash
+p_fmt <- function(p) ifelse(is.na(p), "—",
+                            ifelse(p < 0.001, "< 0.001", formatC(p, format = "f", digits = 3)))
+
+# Format numbers for the text: f2, f3, f4 round to 2, 3 or 4 decimal places and keep trailing zeros
+f2 <- function(x) formatC(x, format = "f", digits = 2)
+f3 <- function(x) formatC(x, format = "f", digits = 3)
+f4 <- function(x) formatC(x, format = "f", digits = 4)
+pct <- function(x, d = 1) formatC(100 * x, format = "f", digits = d)
+
+# A p-value for the text: "< 0.001" or "= 0.012"
+p_txt <- function(p) ifelse(p < 0.001, "< 0.001", paste("=", f3(p)))
+
+# "significant" or "not significant" at the 0.05 level, for the text
+sig_word <- function(p) ifelse(p < 0.05, "significant", "not significant")
+
+# Palettes shared with the paper figures
+trad_labels <- c(explicit   = "Explicit aggregation-based MCDA",
+                 outranking = "Procedural and outranking MCDA",
+                 predictive = "Predictive and statistical",
+                 hybrid     = "Hybrid ML–MCDA")
+trad_colors <- setNames(c("#4198AC", "#ED8D5A", "#264653", "#ECB66C"), trad_labels)
+trad_shapes <- setNames(c(21, 24, 22, 23), trad_labels)
+pair_colors <- c("Within quadrant" = "#ED8D5A", "Between quadrants" = "#4198AC")
+
+# Save report tables before HTML styling. Return the data to the display pipeline.
+save_working <- function(df, stem) {
+  write.csv(df, file.path(out_dir, paste0(stem, ".csv")), row.names = FALSE)
+  df
+}
+
+# Only numbered manuscript and supplement tables go to the publication folder.
+save_table <- function(df, stem, note = NULL, landscape = FALSE) {
+  save_working(df, stem)
+  write.csv(df, file.path(publication_dir, paste0(stem, ".csv")), row.names = FALSE)
+  if (!is.null(note)) message(note)
+  invisible(df)
+}
+
+```
+
+# 1. Introduction
+
+Spatial decision support systems (SDSS) can rank the same places in very different orders depending on the method used to combine the evidence.
+This analysis compares 37 SDSS methods that were applied to one problem, the prioritization of Pennsylvania census tracts for COPD-related public-health attention, using the same 18 criteria.
+Each method was placed in a two-dimensional **method space** that records where its decision structure comes from (specified by the analyst or learned from data) and how visible its decision logic is (transparent or opaque).
+The method space is a compact way to describe how methods differ, but whether distance in that space corresponds to differences in the priorities the methods produce is an empirical question.
+This file addresses the first research question of the study.
+
+**RQ1.** Do methods that are further apart in method space produce more different tract rankings, and which components of method design account for that divergence?
+
+An earlier descriptive analysis found a positive association between method-space distance and ranking divergence that appeared steeper for pairs of methods in different quadrants of the space.
+That analysis fitted ordinary regressions to all pairs of methods, treating each pair as an independent observation.
+Because every method appears in 36 pairs, the pairs are not independent, and ordinary standard errors overstate the precision of such estimates.
+The analysis here therefore works with distance matrices and permutation inference throughout.
+It first expresses the differences between methods, and between their rankings, as distances.
+It then tests the overall association with Mantel tests, estimates how much of the divergence method-space distance explains on its own (Model 1), checks whether the design components can be separated from position in the space, and estimates the role of the components alone (Model 2) and together with method-space distance (Model 3).
+A variance partition summarizes how much each source explains, a simulation checks whether the result depends on the exact placement of the methods, and a supplementary model (Model S1) tests whether crossing a quadrant boundary matters beyond distance.
+
+**Keywords:** spatial decision support, multicriteria decision analysis, Mantel test, multiple regression on distance matrices, quadratic assignment procedure
+
+## 1.1 Data
+
+The analysis uses two input files (**Table 1**).
+The rankings were produced by applying each method to the tract criteria; they are the reference data for this and the RQ2 and RQ3 analyses, and the methods are not rerun here.
+
+```{r inputs-table, echo=FALSE}
+tibble(File = c("`tract_rankings.csv`", "`method_metadata.csv`"),
+       Contents = c("Rankings of the census tracts by each method: one row per tract (`GEOID`) and one column per method. Rank 1 = highest priority; tied scores receive their average rank.",
+                    "One row per method, in the same order as the ranking columns: method-space coordinates (`x`, `y`), placement-confidence tiers (`x_conf`, `y_conf`), quadrant, tradition, and the design components `agg` (aggregation rule), `weight` (weighting scheme) and `learning_role` (role of machine learning).")) %>%
+  save_working("rq1_report_inputs_table") %>%
+  kable(format = "markdown")
+```
+
+[Table 1: ]{style="color: #2c82c9; font-weight: bold;"} Input files.
+
+```{r load-data, class.source = "fold-hide"}
+# Load the rankings and the method metadata
+rankings <- read.csv(file.path(data_dir, "tract_rankings.csv"))
+meta <- read.csv(file.path(data_dir, "method_metadata.csv"))
+
+# Rankings as a matrix: tracts in rows (named by GEOID), methods in columns
+ranks <- as.matrix(rankings[, -1])
+rownames(ranks) <- rankings$GEOID
+```
+
+```{r check-data, include=FALSE}
+# Data checks, run silently: knitting stops with an error if any fails
+n_tracts  <- nrow(ranks)
+n_methods <- ncol(ranks)
+
+stopifnot(
+  # rankings: one row per tract, complete, within 1..n, and no constant column
+  !anyDuplicated(rankings$GEOID),
+  all(is.finite(ranks)),
+  all(apply(ranks, 2, min) >= 1), all(apply(ranks, 2, max) <= n_tracts),
+  all(apply(ranks, 2, sd) > 0),
+  # metadata aligned with ranking columns
+  nrow(meta) == n_methods,
+  identical(meta$method, colnames(ranks)),
+  # coding complete
+  !anyNA(meta[, c("x", "y", "x_conf", "y_conf", "quadrant", "agg", "weight", "learning_role")]),
+  all(meta$x_conf %in% c("high", "moderate", "low")),
+  all(meta$y_conf %in% c("high", "moderate", "low"))
+)
+
+# Quadrant rule: Q1 x>0,y>=0; Q2 x<0,y>=0; Q3 x<0,y<0; Q4 x>0,y<0
+quadrant_rule <- with(meta, case_when(
+  x > 0 & y >= 0 ~ "Q1", x < 0 & y >= 0 ~ "Q2",
+  x < 0 & y <  0 ~ "Q3", x > 0 & y <  0 ~ "Q4"))
+stopifnot(identical(quadrant_rule, meta$quadrant))
+
+n_pairs  <- choose(n_methods, 2)
+n_within <- sum(choose(table(meta$quadrant), 2))
+```
+
+The rankings cover `r format(n_tracts, big.mark = ",")` census tracts and `r n_methods` methods, giving `r n_pairs` pairs of methods, of which `r n_within` lie within the same quadrant and `r n_pairs - n_within` span two quadrants.
+
+# 2. The Methods and Their Design Components
+
+Before relating methods to their rankings, it is useful to see how the methods are spread across the method space and how they differ in design.
+The analysis depends on this spread: a relationship between distance and divergence can only be estimated if pairs of methods differ by a wide range of distances and in different combinations of components.
+Each method has two coordinates, scored from −5 to +5 with an anchored rubric, and three design components coded from its implementation: its aggregation rule (how criterion values become a score or rank), its weighting scheme (how criterion importance is set) and the role of machine learning (whether and where a learned model enters).
+Methods that share coordinates are drawn on a small circle around their common position so that each remains visible (**Figure 1**).
+
+```{r method-space-figure, fig.width = 7.48, fig.height = 7.9, dpi = 300}
+fig1_df <- meta %>%
+  mutate(tradition_label = factor(trad_labels[tradition], levels = trad_labels)) %>%
+  arrange(x, y, label) %>%
+  group_by(x, y) %>%
+  mutate(n_here = n(), k = row_number(),
+         angle = 2 * pi * (k - 1) / n_here + pi / 2,
+         r = ifelse(n_here > 1, 0.28, 0),
+         xp = x + r * cos(angle), yp = y + r * sin(angle)) %>%
+  ungroup()
+
+fig1 <- ggplot(fig1_df, aes(xp, yp)) +
+  geom_hline(yintercept = 0, colour = "grey45", linewidth = 0.4) +
+  geom_vline(xintercept = 0, colour = "grey45", linewidth = 0.4) +
+  annotate("text", x = c(5.1, -5.1, -5.1, 5.1), y = c(5.4, 5.4, -5.4, -5.4),
+           label = c("Q1", "Q2", "Q3", "Q4"), fontface = "bold", colour = "grey35", size = 3.2) +
+  ggrepel::geom_text_repel(aes(label = label), size = 2.0, colour = "grey15",
+                           segment.colour = "grey60", segment.size = 0.2,
+                           box.padding = 0.22, point.padding = 0.12, min.segment.length = 0,
+                           max.overlaps = Inf, max.time = 5, max.iter = 1e5, seed = 42) +
+  geom_point(aes(fill = tradition_label, shape = tradition_label), colour = "grey15",
+             size = 2.2, stroke = 0.3) +
+  scale_fill_manual(values = trad_colors, name = NULL) +
+  scale_shape_manual(values = trad_shapes, name = NULL) +
+  scale_x_continuous(limits = c(-5.6, 5.6), breaks = -5:5) +
+  scale_y_continuous(limits = c(-5.6, 5.6), breaks = -5:5) +
+  coord_equal() +
+  labs(x = "Source of decision structure (data-driven → method-driven)",
+       y = "Visibility of decision logic (opaque → transparent)") +
+  themePaper + theme(legend.position = "bottom") +
+  guides(fill = guide_legend(nrow = 2), shape = guide_legend(nrow = 2))
+fig1
+
+ggsave(file.path(plot_dir, "fig1_method_space.svg"), fig1,
+           width = 190, height = 200, units = "mm", dpi = 300, bg = "white")
+```
+
+[Figure 1: ]{style="color: #2c82c9; font-weight: bold;"} The 37 methods in method space, by methodological tradition. Lines divide the space into four quadrants. Paper: Figure 1.
+
+```{r tradition-table, echo=FALSE}
+meta %>%
+  mutate(Tradition = trad_labels[tradition]) %>%
+  count(Tradition, quadrant) %>%
+  pivot_wider(names_from = quadrant, values_from = n, values_fill = 0) %>%
+  mutate(Total = rowSums(across(starts_with("Q")))) %>%
+  bind_rows(summarise(., Tradition = "Total", across(where(is.numeric), sum))) %>%
+  save_working("rq1_report_tradition_table") %>%
+  kable() %>%
+  kable_styling(bootstrap_options = c("striped", "hover", "condensed"), full_width = FALSE)
+```
+
+[Table 2: ]{style="color: #2c82c9; font-weight: bold;"} Number of methods by tradition and method-space quadrant.
+
+```{r component-table, echo=FALSE}
+meta %>%
+  dplyr::select(agg, weight, learning_role) %>%
+  pivot_longer(everything(), names_to = "Component") %>%
+  count(Component, value, name = "Methods") %>%
+  group_by(Component) %>%
+  summarise(Levels = paste0(value, " (", Methods, ")", collapse = ", "), .groups = "drop") %>%
+  mutate(Component = recode(Component, agg = "Aggregation rule",
+                            weight = "Weighting scheme",
+                            learning_role = "Role of machine learning")) %>%
+  save_working("rq1_report_component_table") %>%
+  kable(format = "markdown")
+```
+
+[Table 3: ]{style="color: #2c82c9; font-weight: bold;"} Levels of the three design components, with the number of methods at each level in parentheses.
+
+```{r methods-facts, include=FALSE}
+quad_counts <- table(meta$quadrant)
+trad_counts <- table(meta$tradition)
+```
+
+The methods are spread unevenly across the space.
+Quadrant 1, which holds method-driven methods with visible logic, contains `r quad_counts[["Q1"]]` of the `r n_methods` methods, while Quadrant 3 contains only `r quad_counts[["Q3"]]`, and the explicit MCDA tradition is the largest group (`r trad_counts[["explicit"]]` methods).
+The design components vary within as well as between traditions, which is what allows their contributions to be separated from position in the space later in the analysis.
+
+# 3. Distance Between Methods and Between Rankings
+
+The question in this step is how to measure, for every pair of methods, both how different the methods are and how different their rankings are.
+Pairwise distances put the two kinds of difference on a common footing, so that one can be related to the other.
+For methods $i$ and $j$, ranking divergence is measured as the **decision-space distance**
+$$
+D^D_{ij} = 1 - \rho_{ij}
+$$
+where $\rho_{ij}$ is the Spearman correlation between the two methods' tract rankings.
+Spearman correlation is used because it compares the order in which methods rank tracts, regardless of the scale of the scores each method computes internally.
+The distance is 0 for identical rankings, 1 for unrelated rankings and up to 2 for reversed rankings.
+Methodological difference is measured as the **method-space distance**, the Euclidean distance between the two methods' coordinates,
+$$
+D^M_{ij} = \sqrt{(x_i - x_j)^2 + (y_i - y_j)^2}.
+$$
+The design components are compared with 0/1 indicators that equal 1 when the two methods differ, for example $A_{ij} = 1$ if they use different aggregation rules; $W_{ij}$ and $L_{ij}$ do the same for the weighting scheme and the role of machine learning, and $B_{ij}$ marks pairs in different quadrants.
+In the code each matrix is stored as a `dist` object holding the `r n_pairs` pairwise values.
+
+```{r distance-matrices}
+rownames(meta) <- meta$method   # label rows so dist objects carry method names
+
+# Decision-space distance from the rankings
+rho <- cor(ranks, method = "spearman")
+dD  <- as.dist(1 - rho)
+
+# Method-space distance from the coordinates
+dM <- dist(meta[, c("x", "y")])
+
+# Component indicators: 1 when the two methods have different codes
+diff_dist <- function(v) {
+  m <- outer(v, v, "!=") * 1
+  dimnames(m) <- list(meta$method, meta$method)
+  as.dist(m)
+}
+
+diff_agg   <- diff_dist(meta$agg)            # aggregation rule (A)
+diff_wt    <- diff_dist(meta$weight)         # weighting scheme (W)
+diff_learn <- diff_dist(meta$learning_role)  # role of machine learning (L)
+between    <- diff_dist(meta$quadrant)       # different quadrants (B)
+dM_x_btw   <- as.dist(as.matrix(dM) * as.matrix(between))   # D^M x B, used by Model S1
+```
+
+```{r check-distances, include=FALSE}
+# Check, run silently: every matrix has one value per method pair
+stopifnot(length(dD) == n_pairs, length(dM) == n_pairs,
+          sum(between == 0) == n_within)
+```
+
+```{r distance-facts, include=FALSE}
+dD_vec <- as.vector(dD)
+inverse_pairs <- which(as.matrix(dD) > 1 & lower.tri(as.matrix(dD)), arr.ind = TRUE)
+inverse_methods <- table(c(rownames(as.matrix(dD))[inverse_pairs[, 1]],
+                           colnames(as.matrix(dD))[inverse_pairs[, 2]]))
+common_method <- names(inverse_methods)[inverse_methods == nrow(inverse_pairs)]
+common_label  <- if (length(common_method) == 1) meta$label[meta$method == common_method] else NA
+```
+
+Rankings differ considerably across methods.
+Decision-space distances range from `r f2(min(dD_vec))` to `r f2(max(dD_vec))` across the `r n_pairs` pairs, with a median of `r f2(median(dD_vec))`.
+`r nrow(inverse_pairs)` pairs have distances above 1, meaning their rankings are weakly inversely related`r if (!is.na(common_label)) paste0(", and every one of them involves ", common_label) else ""`.
+There is therefore real divergence to explain, and the question is how much of it follows from the differences between methods recorded in the method space and the design components.
+
+# 4. Statistical Approach
+
+The models relate decision-space distance to the method-level distances by **multiple regression on distance matrices** (MRM; Legendre, Lapointe & Casgrain 1994; Lichstein 2007).
+MRM estimates ordinary least-squares coefficients on the `r n_pairs` pairs but assesses them by permuting method labels, which moves all the pairs that share a method together and so respects their dependence.
+Three nested models address RQ1, and a fourth is reported as a supplementary check:
+$$
+\begin{aligned}
+\text{Model 1:}\quad D^D_{ij} &= \beta_0 + \beta_1 D^M_{ij} + \varepsilon_{ij} \\
+\text{Model 2:}\quad D^D_{ij} &= \beta_0 + \beta_1 A_{ij} + \beta_2 W_{ij} + \beta_3 L_{ij} + \varepsilon_{ij} \\
+\text{Model 3:}\quad D^D_{ij} &= \beta_0 + \beta_1 D^M_{ij} + \beta_2 A_{ij} + \beta_3 W_{ij} + \beta_4 L_{ij} + \varepsilon_{ij} \\
+\text{Model S1:}\quad D^D_{ij} &= \beta_0 + \beta_1 D^M_{ij} + \beta_2 B_{ij} + \beta_3 \left(D^M_{ij} \times B_{ij}\right) + \varepsilon_{ij}
+\end{aligned}
+$$
+Model 1 measures the overall association between methodological distance and ranking divergence, Model 2 relates divergence to the specific design components that the method space summarizes, and Model 3 asks whether method-space distance still explains divergence once those components are accounted for.
+Model S1 lets the slope on method-space distance differ for pairs within and between quadrants.
+
+When predictors are correlated, the MRM permutation p-values for individual coefficients can be misleading.
+The coefficients of Models 2, 3 and S1 are therefore also tested with the quadratic assignment procedure with semi-partialling (qapspp; Dekker, Krackhardt & Snijders 2007).
+For each coefficient, qapspp regresses the predictor on the other predictors, permutes only the residuals by shuffling method labels, refits the full model and compares the coefficient's t-statistic with its permutation distribution.
+This asks whether a predictor explains divergence beyond what the other predictors already explain, and it keeps false positives close to their nominal rate when predictors are correlated.
+Model 1 has a single predictor, so its MRM p-value is already valid.
+Because the effective sample size is closer to the 37 methods than to the `r n_pairs` pairs, no model has more than five terms.
+
+All permutation counts and random seeds are set in one place.
+The four MRM models are estimated together, and the three qapspp tests together, so that each uses a fixed sequence of random permutations.
+
+```{r settings}
+seed_models <- 2026   # seed for the Mantel, MRM and qapspp permutations
+seed_sims   <- 123    # seed for the placement-uncertainty draws
+np          <- 9999   # permutations for the Mantel tests and MRM models
+qap_reps    <- 5000   # permutations for the qapspp coefficient tests
+n_sims      <- 1000   # placement-uncertainty realizations
+np_sim      <- 999    # MRM permutations within each realization
+
+# Half-width of each method's placement interval, by confidence tier
+halfwidth <- c(high = 0.5, moderate = 1, low = 1.5)
+```
+
+```{r model-estimation}
+# MRM models (fitted in this order with one seed so the permutation p-values are reproducible)
+set.seed(seed_models)
+model_1  <- ecodist::MRM(dD ~ dM,                                   nperm = np)
+model_S1 <- ecodist::MRM(dD ~ dM + between + dM_x_btw,              nperm = np)
+model_2  <- ecodist::MRM(dD ~ diff_agg + diff_wt + diff_learn,      nperm = np)
+model_3  <- ecodist::MRM(dD ~ diff_agg + diff_wt + diff_learn + dM, nperm = np)
+
+# qapspp coefficient tests for the models with correlated predictors.
+# netlm needs full square matrices; mode = "graph" treats them as symmetric (each pair once)
+M <- function(d) as.matrix(d)
+set.seed(seed_models)
+qap_S1 <- sna::netlm(M(dD), list(M(dM), M(between), M(dM_x_btw)),
+                     mode = "graph", nullhyp = "qapspp", reps = qap_reps)
+qap_2  <- sna::netlm(M(dD), list(M(diff_agg), M(diff_wt), M(diff_learn)),
+                     mode = "graph", nullhyp = "qapspp", reps = qap_reps)
+qap_3  <- sna::netlm(M(dD), list(M(diff_agg), M(diff_wt), M(diff_learn), M(dM)),
+                     mode = "graph", nullhyp = "qapspp", reps = qap_reps)
+
+# netlm labels predictors x1, x2, ...; attach the real names
+qap_S1$names <- c("Intercept", "dM", "between", "dM_x_btw")
+qap_2$names  <- c("Intercept", "diff_agg", "diff_wt", "diff_learn")
+qap_3$names  <- c("Intercept", "diff_agg", "diff_wt", "diff_learn", "dM")
+```
+
+```{r results-table, class.source = "fold-hide"}
+R2 <- function(m) unname(m$r.squared["R2"])
+
+# Coefficients and p-values from an MRM fit
+tidy_mrm <- function(m, model) {
+  tibble(model = model,
+         term = rownames(m$coef),
+         estimate = m$coef[, 1],
+         p_perm = m$coef[, 2],
+         R2 = R2(m),
+         p_R2 = unname(m$r.squared["pval"]))
+}
+
+# Two-sided qapspp p-values from a netlm fit
+tidy_qap <- function(q, model) {
+  tibble(model = model, term = q$names, p_qap = q$pgreqabs)
+}
+
+results_table <- bind_rows(tidy_mrm(model_1, "Model 1"), tidy_mrm(model_2, "Model 2"),
+                           tidy_mrm(model_3, "Model 3"), tidy_mrm(model_S1, "Model S1")) %>%
+  mutate(term = ifelse(term == "Int", "Intercept", term),
+         # ecodist does not test the intercept (it reports p = 1), so blank it
+         p_perm = ifelse(term == "Intercept", NA, p_perm)) %>%
+  left_join(bind_rows(tidy_qap(qap_2, "Model 2"), tidy_qap(qap_3, "Model 3"),
+                      tidy_qap(qap_S1, "Model S1")),
+            by = c("model", "term"))
+
+# Readable term labels
+paper_terms <- c(Intercept = "Intercept", dM = "Method-space distance",
+                 diff_agg = "Differs: aggregation rule", diff_wt = "Differs: weighting scheme",
+                 diff_learn = "Differs: role of machine learning",
+                 between = "Between quadrants", dM_x_btw = "Method-space distance × between quadrants")
+
+# Look up one value from the results table, for the text
+rt <- function(mod, trm, col) unname(results_table %>% filter(model == mod, term == trm) %>% pull(all_of(col)))
+
+# Coefficient cell: estimate (p)
+coef_cell <- function(est, p) ifelse(is.na(p), f3(est), paste0(f3(est), " (", p_fmt(p), ")"))
+```
+
+# 5. Overall Association: Mantel Tests
+
+The first question is whether methods that are further apart in method space produce more divergent rankings at all.
+A direct test is needed because the method space was built from method design alone, without reference to any results.
+The Mantel test (Mantel 1967) is the standard test of association between two distance matrices: it correlates the pairwise values and compares the correlation with its distribution when the method labels of one matrix are shuffled.
+The Pearson version is Model 1 in correlation form, since its squared correlation equals the $R^2$ of Model 1.
+The Spearman version correlates the ranks of the distances, so it does not assume a straight-line relationship and is less affected by a few extreme pairs.
+
+```{r mantel}
+set.seed(seed_models)
+
+# Pearson Mantel test: correlation between method-space and decision-space distance
+mantel_pearson  <- vegan::mantel(dM, dD, method = "pearson",  permutations = np)
+
+# Spearman Mantel test: the same test on the ranks of the distances
+mantel_spearman <- vegan::mantel(dM, dD, method = "spearman", permutations = np)
+
+mantel_table <- tibble(
+  test = c("Mantel (Pearson)", "Mantel (Spearman)"),
+  r    = c(mantel_pearson$statistic, mantel_spearman$statistic),
+  p    = c(mantel_pearson$signif,    mantel_spearman$signif))
+```
+
+```{r mantel-table, echo=FALSE}
+mantel_table %>%
+  mutate(p = p_fmt(p)) %>%
+  rename(Test = test, `Mantel r` = r, `p (permutation)` = p) %>%
+  save_working("rq1_report_mantel_table") %>%
+  kable(digits = 3) %>%
+  kable_styling(bootstrap_options = c("striped", "hover", "condensed"), full_width = FALSE)
+```
+
+[Table 4: ]{style="color: #2c82c9; font-weight: bold;"} Mantel tests of the association between method-space and decision-space distance (`r format(np, big.mark = ",")` permutations, one-sided).
+
+Methodological distance and ranking divergence are positively associated (Pearson $r =$ `r f2(mantel_pearson$statistic)`, $p$ `r p_txt(mantel_pearson$signif)`; Spearman $r =$ `r f2(mantel_spearman$statistic)`, $p$ `r p_txt(mantel_spearman$signif)`).
+The two versions agree closely, so the association does not depend on a linear form or on a handful of unusual pairs.
+Methods that sit further apart in the method space do tend to rank tracts differently, but the correlation is moderate, which leaves room for other differences between methods to matter.
+
+# 6. Method-Space Distance Alone: Model 1
+
+Model 1 expresses the Mantel association as a slope, which shows how much ranking divergence increases per unit of distance in the method space and how much of the variation in divergence that distance accounts for.
+
+```{r model-1-facts, include=FALSE}
+max_dist <- sqrt(10^2 + 10^2)   # distance between opposite corners of the -5..5 space
+```
+
+```{r model-1-table, echo=FALSE}
+results_table %>%
+  filter(model == "Model 1") %>%
+  transmute(Term = paper_terms[term], Coefficient = f4(estimate), `p (MRM)` = p_fmt(p_perm)) %>%
+  save_working("rq1_report_model_1_table") %>%
+  kable() %>%
+  kable_styling(bootstrap_options = c("striped", "hover", "condensed"), full_width = FALSE)
+```
+
+[Table 5: ]{style="color: #2c82c9; font-weight: bold;"} Model 1 coefficients. The outcome is decision-space distance ($1 - \rho$); MRM permutation p-value (`r format(np, big.mark = ",")` permutations). $R^2$ = `r f3(R2(model_1))`.
+
+Each additional unit of method-space distance is associated with a decision-space distance `r f4(rt("Model 1", "dM", "estimate"))` higher ($p$ `r p_txt(rt("Model 1", "dM", "p_perm"))`), and method-space distance accounts for `r pct(R2(model_1))` percent of the variation in ranking divergence across pairs.
+Moving from one corner of the space to the opposite corner (a distance of `r formatC(max_dist, format = "f", digits = 1)`) therefore implies a difference of roughly `r f2(max_dist * rt("Model 1", "dM", "estimate"))` in $1 - \rho$.
+The method space captures a real but limited part of why methods disagree, which motivates looking at the specific design choices it summarizes.
+
+# 7. Can Design Components Be Separated from Method-Space Position?
+
+Before the design components are modelled, it is necessary to know how strongly they overlap with method-space distance and with one another.
+Position in the method space partly reflects the same design choices, so if the predictors were highly correlated the models could not attribute divergence to one rather than another.
+The check is the correlation among the pairwise predictors across the `r n_pairs` pairs (**Figure 2**).
+
+```{r collinearity, fig.width = 6.5, fig.height = 5.5, dpi = 300}
+pred_vectors <- cbind(dM         = as.vector(dM),
+                      diff_agg   = as.vector(diff_agg),
+                      diff_wt    = as.vector(diff_wt),
+                      diff_learn = as.vector(diff_learn),
+                      between    = as.vector(between),
+                      dM_x_btw   = as.vector(dM_x_btw))
+pred_cor <- cor(pred_vectors)
+
+pred_labels <- c(dM = "Method-space distance", diff_agg = "Differs: aggregation",
+                 diff_wt = "Differs: weighting", diff_learn = "Differs: role of ML",
+                 between = "Between quadrants", dM_x_btw = "Distance × between")
+plot_cor <- pred_cor
+dimnames(plot_cor) <- list(pred_labels[colnames(pred_cor)], pred_labels[colnames(pred_cor)])
+
+rq1_correlations <- ggcorrplot(plot_cor, type = "lower", lab = TRUE, lab_size = 3.5,
+           colors = c("#4198AC", "white", "#ED8D5A"), outline.color = "white") +
+  theme(axis.text = element_text(size = 9))
+rq1_correlations
+ggsave(file.path(plot_dir, "rq1_correlations.png"), rq1_correlations, width = 6.5, height = 5.5, dpi = 300, bg = "white")
+```
+
+[Figure 2: ]{style="color: #2c82c9; font-weight: bold;"} Pearson correlations among the pairwise predictors across the `r n_pairs` method pairs.
+
+```{r share-facts, include=FALSE}
+share_differ <- colMeans(pred_vectors[, c("diff_agg", "diff_wt", "diff_learn")])
+```
+
+The aggregation and weighting indicators are nearly uncorrelated with each other ($r =$ `r f2(pred_cor["diff_agg", "diff_wt"])`) and only weakly or moderately correlated with method-space distance ($r =$ `r f2(pred_cor["dM", "diff_agg"])` and `r f2(pred_cor["dM", "diff_wt"])`), so their effects can be estimated separately.
+The role of machine learning is more closely tied to position in the space ($r =$ `r f2(pred_cor["dM", "diff_learn"])`), because the horizontal axis largely records whether a method's structure is learned from data.
+Its coefficient in Model 3 should therefore be read with caution, and the qapspp tests are used for all models with more than one predictor.
+Most pairs of methods differ on each component (aggregation `r pct(share_differ[["diff_agg"]], 0)`%, weighting `r pct(share_differ[["diff_wt"]], 0)`%, role of machine learning `r pct(share_differ[["diff_learn"]], 0)`% of pairs), so each indicator has adequate variation.
+
+```{r paper-tabS6, class.source = "fold-hide"}
+# Supplementary Table S6: correlations among the four RQ1 predictors
+s7_vars  <- c("dM", "diff_agg", "diff_wt", "diff_learn")
+s7_names <- c(dM = "Method-space distance", diff_agg = "Differs: aggregation rule",
+              diff_wt = "Differs: weighting scheme", diff_learn = "Differs: role of machine learning")
+s7_txt <- matrix(f2(pred_cor[s7_vars, s7_vars]), nrow = length(s7_vars))
+s7_txt[upper.tri(s7_txt)] <- ""
+tabS6 <- as_tibble(s7_txt, .name_repair = ~ unname(s7_names)) %>%
+  mutate(Predictor = unname(s7_names), .before = 1)
+tabS6_note <- paste0("Pearson correlations across the ", n_pairs, " method pairs. The three component ",
+                     "predictors are 0/1 indicators (1 = the two methods differ).")
+save_table(tabS6, "tabS6_rq1_predictor_correlations", note = tabS6_note)
+```
+
+# 8. Design Components and Method Space Together: Models 2 and 3
+
+The central question of RQ1 is which aspects of method design account for divergence, and whether position in the method space adds anything once they are known.
+Model 2 relates divergence to the three design components alone, which shows which design choices are associated with different rankings when the others are held constant.
+Model 3 adds method-space distance, so that its coefficient measures any association with divergence that the coded components do not capture.
+**Table 6** presents Models 1 to 3 together, with qapspp p-values for the models with several predictors.
+
+```{r paper-tab2}
+tab2_models <- c("Model 1", "Model 2", "Model 3")
+tab2_term_order <- c("Intercept", "dM", "diff_agg", "diff_wt", "diff_learn")
+
+# Coefficients: MRM permutation p-value for Model 1 (one predictor); qapspp for Models 2 and 3
+tab2_coef <- results_table %>%
+  filter(model %in% tab2_models) %>%
+  mutate(p_show = ifelse(model == "Model 1", p_perm, p_qap),
+         cell = coef_cell(estimate, p_show)) %>%
+  dplyr::select(term, model, cell) %>%
+  pivot_wider(names_from = model, values_from = cell) %>%
+  mutate(term = factor(term, levels = tab2_term_order)) %>%
+  arrange(term) %>%
+  mutate(Term = paper_terms[as.character(term)]) %>%
+  dplyr::select(Term, all_of(tab2_models)) %>%
+  mutate(across(-Term, ~ ifelse(is.na(.x), "", .x)))
+
+# Fit statistics
+fit_m <- results_table %>% distinct(model, R2, p_R2)
+fit_val <- function(m, col) fit_m[[col]][fit_m$model == m]
+tab2_fit <- tibble(
+  Term = c("R²", "p (R²)", "Method pairs"),
+  `Model 1` = c(f3(fit_val("Model 1", "R2")), p_fmt(fit_val("Model 1", "p_R2")), as.character(n_pairs)),
+  `Model 2` = c(f3(fit_val("Model 2", "R2")), p_fmt(fit_val("Model 2", "p_R2")), as.character(n_pairs)),
+  `Model 3` = c(f3(fit_val("Model 3", "R2")), p_fmt(fit_val("Model 3", "p_R2")), as.character(n_pairs)))
+
+# Variance partition of the Model 3 R² (Section 9)
+var_part <- tibble(
+  component = c("Unique to method-space distance (Model 3 - Model 2)",
+                "Unique to design components (Model 3 - Model 1)",
+                "Shared (method-space distance and components)",
+                "Total explained (Model 3)"),
+  R2 = c(R2(model_3) - R2(model_2),
+         R2(model_3) - R2(model_1),
+         R2(model_3) - (R2(model_3) - R2(model_2)) - (R2(model_3) - R2(model_1)),
+         R2(model_3)))
+tab2_vp <- tibble(
+  Term = c("Variance partition (Model 3 R²)", "  Unique to method-space distance",
+           "  Unique to design components", "  Shared"),
+  `Model 1` = "", `Model 2` = "",
+  `Model 3` = c("", f3(var_part$R2[1]), f3(var_part$R2[2]), f3(var_part$R2[3])))
+
+spacer <- tibble(Term = "", `Model 1` = "", `Model 2` = "", `Model 3` = "")
+tab2 <- bind_rows(tab2_coef, spacer, tab2_fit, spacer, tab2_vp)
+
+tab2_note <- paste0(
+  "Cells show coefficient (p-value); outcome is decision-space distance (1 − Spearman ρ) across ",
+  n_pairs, " method pairs. Model 1: MRM permutation p-value (", format(np, big.mark = ","),
+  " permutations). Models 2 and 3: two-sided semi-partialling QAP (qapspp) p-values (",
+  format(qap_reps, big.mark = ","), " permutations). R² p-values from the MRM permutation test. ",
+  "Mantel correlation between method-space and decision-space distance: Pearson r = ",
+  f2(mantel_pearson$statistic), " (p ", p_txt(mantel_pearson$signif), "); Spearman r = ",
+  f2(mantel_spearman$statistic), " (p ", p_txt(mantel_spearman$signif), "); ",
+  format(np, big.mark = ","), " permutations. Variance partition: unique to method-space distance = ",
+  "R²(Model 3) − R²(Model 2); unique to design components = R²(Model 3) − R²(Model 1); shared = remainder.")
+
+save_table(tab2, "tab2_rq1_models", note = tab2_note)
+```
+
+```{r tab2-display, echo=FALSE}
+tab2 %>%
+  kable(align = c("l", "r", "r", "r")) %>%
+  kable_styling(bootstrap_options = c("hover", "condensed"), full_width = FALSE)
+```
+
+[Table 6: ]{style="color: #2c82c9; font-weight: bold;"} Models 1 to 3. `r tab2_note` Paper: Table 2.
+
+```{r models-2-3-facts, include=FALSE}
+comps <- c("diff_agg", "diff_wt", "diff_learn")
+comp_labels <- c(diff_agg = "aggregation rule", diff_wt = "weighting scheme", diff_learn = "role of machine learning")
+sig2 <- comps[sapply(comps, function(v) rt("Model 2", v, "p_qap") < 0.05)]
+sig3 <- comps[sapply(comps, function(v) rt("Model 3", v, "p_qap") < 0.05)]
+list_terms <- function(v) if (length(v) == 0) "none of the three components" else paste(comp_labels[v], collapse = ", ")
+dM_ratio <- rt("Model 3", "dM", "estimate") / rt("Model 1", "dM", "estimate")
+```
+
+The design components explain more of the divergence than method-space distance alone ($R^2$ = `r f3(R2(model_2))` for Model 2 against `r f3(R2(model_1))` for Model 1).
+Holding the other components constant, pairs that differ in aggregation rule diverge by `r f2(rt("Model 2", "diff_agg", "estimate"))` more in $1 - \rho$ than pairs that share a rule, pairs that differ in weighting scheme by `r f2(rt("Model 2", "diff_wt", "estimate"))`, and pairs that differ in the role of machine learning by `r f2(rt("Model 2", "diff_learn", "estimate"))`; the components significant under qapspp in Model 2 are: `r list_terms(sig2)`.
+When method-space distance is added in Model 3, the aggregation and weighting coefficients change little (`r f2(rt("Model 3", "diff_agg", "estimate"))` and `r f2(rt("Model 3", "diff_wt", "estimate"))`), the components that remain significant are: `r list_terms(sig3)`, and the machine-learning coefficient falls to `r f2(rt("Model 3", "diff_learn", "estimate"))` (qapspp $p$ `r p_txt(rt("Model 3", "diff_learn", "p_qap"))`).
+The method-space coefficient falls to `r f3(rt("Model 3", "dM", "estimate"))`, about `r pct(dM_ratio, 0)` percent of its Model 1 value, but remains `r sig_word(rt("Model 3", "dM", "p_qap"))` (qapspp $p$ `r p_txt(rt("Model 3", "dM", "p_qap"))`).
+In answer to the second part of RQ1, differences in aggregation rule and weighting scheme are the most consistent correlates of ranking divergence.
+The apparent effect of machine learning cannot be separated from position in the method space, with which it is strongly correlated, and position in the space retains a smaller association of its own.
+The intercept of Model 3 is slightly negative (`r f3(rt("Model 3", "Intercept", "estimate"))`), a reminder that an additive model of 0/1 indicators is only an approximation for pairs of very similar methods.
+
+# 9. How Much Does Each Source Explain? Variance Partition
+
+Coefficients show which predictors matter, but not how much of the explained variation is specific to the method space and how much it shares with the components.
+This matters for interpreting the method space: if most of its explanatory power is shared, it works mainly as a summary of the components.
+The variance explained by Model 3 is partitioned using the $R^2$ of the nested models: the part unique to method-space distance is $R^2_{3} - R^2_{2}$, the part unique to the components is $R^2_{3} - R^2_{1}$, and the remainder is shared.
+
+```{r variance-table, echo=FALSE}
+var_part %>%
+  mutate(`Share of Model 3 R²` = R2 / R2(model_3)) %>%
+  rename(Component = component, `R²` = R2) %>%
+  save_working("rq1_report_variance_table") %>%
+  kable(digits = 3) %>%
+  kable_styling(bootstrap_options = c("striped", "hover", "condensed"), full_width = FALSE)
+```
+
+[Table 7: ]{style="color: #2c82c9; font-weight: bold;"} Partition of the variance in decision-space distance explained by Model 3.
+
+Of the `r pct(R2(model_3))` percent of variation explained by Model 3, `r pct(var_part$R2[1])` percentage points are unique to method-space distance, `r pct(var_part$R2[2])` are unique to the design components, and `r pct(var_part$R2[3])` are shared.
+Most of what the method space explains about ranking divergence is therefore also explained by the aggregation, weighting and learning components it summarizes, while the components carry substantial explanatory power that the space does not.
+The method space is a useful summary of methodological difference, but the specific design choices are the better guide to which methods will disagree.
+The remaining `r pct(1 - R2(model_3), 0)` percent of the variation in divergence is not explained by these predictors, which points to implementation details that the coding does not capture.
+
+# 10. Robustness to Placement Uncertainty
+
+The method-space coordinates are judgements made with a rubric, and some methods could reasonably have been placed one or two points away.
+If the Model 3 result depended on the exact coordinates, it would be fragile.
+The check repeats Model 3 across `r format(n_sims, big.mark = ",")` realizations of the method space, in each of which every method's coordinates are redrawn uniformly within its placement interval (±0.5, ±1 or ±1.5 points for high, moderate and low confidence, bounded at ±5).
+Only method-space distance changes between realizations; the rankings and the component codes are held fixed.
+
+```{r placement-uncertainty}
+# Interval bounds for each method's coordinates
+bounds <- meta %>%
+  mutate(x_lower = pmax(-5, x - halfwidth[x_conf]),
+         x_upper = pmin( 5, x + halfwidth[x_conf]),
+         y_lower = pmax(-5, y - halfwidth[y_conf]),
+         y_upper = pmin( 5, y + halfwidth[y_conf]))
+
+set.seed(seed_sims)
+uncertainty_draws <- map_dfr(seq_len(n_sims), function(s) {
+  # Redraw every method's position within its interval
+  xy <- data.frame(x = runif(n_methods, bounds$x_lower, bounds$x_upper),
+                   y = runif(n_methods, bounds$y_lower, bounds$y_upper),
+                   row.names = meta$method)
+  dM_sim <- dist(xy)
+
+  # Refit Model 3 with the redrawn method-space distance
+  fit <- ecodist::MRM(dD ~ diff_agg + diff_wt + diff_learn + dM_sim,
+                      nperm = np_sim)
+
+  tibble(sim = s,
+         dM_coef = fit$coef["dM_sim", 1],
+         dM_p    = fit$coef["dM_sim", 2],
+         R2      = R2(fit))
+})
+
+# Spread of the method-space coefficient and how often it is significant
+uncertainty_summary <- uncertainty_draws %>%
+  summarise(dM_coef_mean = mean(dM_coef),
+            dM_coef_q025 = quantile(dM_coef, 0.025),
+            dM_coef_q975 = quantile(dM_coef, 0.975),
+            share_p_lt_05 = mean(dM_p < 0.05),
+            R2_mean = mean(R2))
+```
+
+```{r paper-figS1, fig.width = 5.51, fig.height = 3.54, dpi = 300}
+figS1 <- ggplot(uncertainty_draws, aes(dM_coef)) +
+  geom_histogram(bins = 40, fill = "#4198AC", colour = "white", linewidth = 0.2) +
+  geom_vline(xintercept = model_3$coef["dM", 1], colour = "#ED8D5A", linetype = "dashed", linewidth = 0.7) +
+  labs(x = "Model 3 method-space distance coefficient", y = "Realizations") +
+  themePaper
+figS1
+
+ggsave(file.path(plot_dir, "figS1_rq1_placement_uncertainty.svg"), figS1,
+           width = 140, height = 90, units = "mm", dpi = 300, bg = "white")
+```
+
+[Figure 3: ]{style="color: #2c82c9; font-weight: bold;"} Distribution of the Model 3 method-space coefficient across `r format(n_sims, big.mark = ",")` realizations of the method space (`r format(np_sim, big.mark = ",")` MRM permutations each). The dashed line marks the estimate at the assigned coordinates. Paper: Figure S1.
+
+Across the realizations, the method-space coefficient averages `r f3(uncertainty_summary$dM_coef_mean)` (central 95 percent `r f3(uncertainty_summary$dM_coef_q025)` to `r f3(uncertainty_summary$dM_coef_q975)`) and is significant at the 0.05 level in `r pct(uncertainty_summary$share_p_lt_05)` percent of them, while the model's $R^2$ barely changes (mean `r f3(uncertainty_summary$R2_mean)`).
+The small independent contribution of the method space found in Model 3 does not depend on the precise placement of the methods.
+
+# 11. Supplementary Analysis: Do Quadrant Boundaries Matter?
+
+The method space is divided into four quadrants, and earlier descriptive results suggested that divergence rises faster for pairs that span two quadrants.
+If so, the quadrants would mark meaningful breaks in how methods behave rather than just a convenient way of describing the space.
+Model S1 tests this by allowing a separate intercept and slope for pairs in different quadrants; the within-quadrant slope is the method-space coefficient and the between-quadrant slope adds the interaction coefficient, whose qapspp test asks whether the two differ.
+
+```{r paper-tabS5}
+s1 <- results_table %>% filter(model == "Model S1")
+s1_val <- function(trm, col) unname(s1[[col]][s1$term == trm])
+s1_slopes <- c(within  = s1_val("dM", "estimate"),
+               between = s1_val("dM", "estimate") + s1_val("dM_x_btw", "estimate"))
+
+tabS5 <- bind_rows(
+  s1 %>%
+    mutate(term = factor(term, levels = c("Intercept", "dM", "between", "dM_x_btw"))) %>%
+    arrange(term) %>%
+    transmute(Term = paper_terms[as.character(term)], Coefficient = f3(estimate),
+              `p (MRM)` = p_fmt(p_perm), `p (qapspp)` = p_fmt(p_qap)),
+  tibble(Term = "", Coefficient = "", `p (MRM)` = "", `p (qapspp)` = ""),
+  tibble(Term = c("Slope within quadrants", "Slope between quadrants", "R²", "p (R²)",
+                  "Method pairs (within / between quadrants)"),
+         Coefficient = c(f3(s1_slopes[["within"]]), f3(s1_slopes[["between"]]),
+                         f3(s1_val("dM", "R2")), p_fmt(s1_val("dM", "p_R2")),
+                         paste0(n_pairs, " (", n_within, " / ", n_pairs - n_within, ")")),
+         `p (MRM)` = "", `p (qapspp)` = ""))
+
+tabS5_note <- paste0(
+  "Model S1: decision-space distance regressed on method-space distance, a between-quadrant indicator ",
+  "(1 = the two methods lie in different quadrants) and their interaction. The slope within quadrants is the ",
+  "method-space distance coefficient; the slope between quadrants adds the interaction coefficient, whose ",
+  "p-value tests the difference. MRM permutation p-values (", format(np, big.mark = ","),
+  " permutations); two-sided qapspp p-values (", format(qap_reps, big.mark = ","), " permutations).")
+save_table(tabS5, "tabS5_rq1_model_S1", note = tabS5_note)
+```
+
+```{r tabS5-display, echo=FALSE}
+tabS5 %>% kable() %>% kable_styling(bootstrap_options = c("hover", "condensed"), full_width = FALSE)
+```
+
+[Table 8: ]{style="color: #2c82c9; font-weight: bold;"} Model S1. `r tabS5_note` Paper: Table S5.
+
+```{r model-S1-figure, fig.width = 7.48, fig.height = 4.7, dpi = 300}
+b <- model_S1$coef[, 1]
+pairs_df <- tibble(dM = as.vector(dM), dD = as.vector(dD),
+                   group = ifelse(as.vector(between) == 1, "Between quadrants", "Within quadrant"))
+fit_lines <- tibble(group = c("Within quadrant", "Between quadrants"),
+                    intercept = c(b["Int"], b["Int"] + b["between"]),
+                    slope = c(b["dM"], b["dM"] + b["dM_x_btw"]))
+
+rq1_model_S1 <- ggplot(pairs_df, aes(dM, dD)) +
+  geom_hline(yintercept = 1, colour = "grey60", linetype = "dashed") +
+  geom_point(aes(fill = group), shape = 21, colour = "grey25", size = 1.6, stroke = 0.25,
+             alpha = 0.8, position = position_jitter(width = 0.08, height = 0, seed = 1)) +
+  geom_abline(data = fit_lines, aes(intercept = intercept, slope = slope, colour = group), linewidth = 0.9) +
+  scale_fill_manual(values = pair_colors, name = NULL) +
+  scale_colour_manual(values = pair_colors, name = NULL) +
+  labs(x = "Method-space distance", y = expression("Decision-space distance (1 - " * rho * ")")) +
+  themePaper + theme(legend.position = "bottom")
+rq1_model_S1
+ggsave(file.path(plot_dir, "rq1_model_S1.png"), rq1_model_S1, width = 7.48, height = 4.7, dpi = 300, bg = "white")
+```
+
+[Figure 4: ]{style="color: #2c82c9; font-weight: bold;"} Decision-space distance against method-space distance for the `r n_pairs` method pairs, with the Model S1 fitted lines for pairs within and between quadrants. Points are jittered horizontally because method-space distances take a limited set of values; the dashed line marks unrelated rankings.
+
+The slope is numerically steeper between quadrants (`r f3(s1_slopes[["between"]])`) than within them (`r f3(s1_slopes[["within"]])`), but the difference is `r sig_word(s1_val("dM_x_btw", "p_qap"))` (qapspp $p$ `r p_txt(s1_val("dM_x_btw", "p_qap"))`), and Model S1 raises $R^2$ only from `r f3(R2(model_1))` to `r f3(R2(model_S1))`.
+Quadrant boundaries therefore do not mark a change in how divergence grows with methodological distance; the quadrants are a convenient way to describe the method space, but the relationship is better summarized by distance and by the design components.
+
+# 12. Exploratory Figure: Coefficient Intervals
+
+The MRM and qapspp tests give p-values but no standard errors, so the coefficients in Table 6 cannot be shown with conventional confidence intervals.
+This exploratory figure, which is not reported in the paper, shows one way to display their uncertainty: 95% leave-one-method-out jackknife intervals, in which each model is refitted `r n_methods` times, each time dropping one method and all its pairs.
+Dropping whole methods respects the dependence among pairs that share a method.
+The jackknife is more conservative than the qapspp tests, so the two can disagree for coefficients near the threshold of significance.
+
+```{r candidate-dotwhisker, fig.width = 5.51, fig.height = 4.5, dpi = 300}
+# Pair-level data in dist() order (lower triangle, column-major)
+lt <- which(lower.tri(matrix(0, n_methods, n_methods)), arr.ind = TRUE)
+pair_df <- tibble(i = lt[, 1], j = lt[, 2],
+                  dD = as.vector(dD), dM = as.vector(dM),
+                  diff_agg = as.vector(diff_agg), diff_wt = as.vector(diff_wt),
+                  diff_learn = as.vector(diff_learn))
+
+paper_forms <- list(`Model 1` = dD ~ dM,
+                    `Model 2` = dD ~ diff_agg + diff_wt + diff_learn,
+                    `Model 3` = dD ~ diff_agg + diff_wt + diff_learn + dM)
+mrm_fits <- list(`Model 1` = model_1, `Model 2` = model_2, `Model 3` = model_3)
+
+jackknife_coefs <- imap_dfr(paper_forms, function(f, mod) {
+  full <- coef(lm(f, data = pair_df))
+  # OLS on the pairs reproduces the MRM coefficients
+  stopifnot(isTRUE(all.equal(unname(full), unname(mrm_fits[[mod]]$coef[, 1]))))
+  jk <- sapply(seq_len(n_methods), function(m) coef(lm(f, data = filter(pair_df, i != m, j != m))))
+  se <- sqrt((n_methods - 1) / n_methods * rowSums((jk - rowMeans(jk))^2))
+  tcrit <- qt(0.975, n_methods - 1)
+  tibble(model = mod, term = names(full), estimate = unname(full), jk_se = unname(se),
+         lower = estimate - tcrit * jk_se, upper = estimate + tcrit * jk_se)
+}) %>%
+  mutate(term = ifelse(term == "(Intercept)", "Intercept", term))
+
+dw_df <- jackknife_coefs %>%
+  filter(term != "Intercept") %>%
+  mutate(panel = factor(ifelse(term == "dM", "Method-space\ndistance\n(per unit)", "Design\ncomponents\n(differ vs\nshare)"),
+                        levels = c("Design\ncomponents\n(differ vs\nshare)", "Method-space\ndistance\n(per unit)")),
+         term_label = factor(paper_terms[term], levels = rev(paper_terms[c("diff_agg", "diff_wt", "diff_learn", "dM")])),
+         model = factor(model, levels = c("Model 1", "Model 2", "Model 3")))
+
+model_colors <- c("Model 1" = "#7BC0CD", "Model 2" = "#ECB66C", "Model 3" = "#264653")
+fig_dw <- ggplot(dw_df, aes(estimate, term_label, colour = model, shape = model)) +
+  geom_vline(xintercept = 0, colour = "grey55", linetype = "dashed", linewidth = 0.4) +
+  geom_errorbarh(aes(xmin = lower, xmax = upper), height = 0, linewidth = 0.6,
+                 position = position_dodge(width = 0.5)) +
+  geom_point(size = 2, position = position_dodge(width = 0.5)) +
+  facet_grid(panel ~ ., scales = "free", space = "free_y") +
+  scale_colour_manual(values = model_colors, name = NULL) +
+  scale_shape_manual(values = c("Model 1" = 16, "Model 2" = 17, "Model 3" = 15), name = NULL) +
+  labs(x = "Coefficient (change in 1 − ρ); whiskers: 95% jackknife interval", y = NULL) +
+  themePaper +
+  theme(legend.position = "bottom", strip.text.y = element_text(size = 7, angle = 0))
+fig_dw
+
+ggsave(file.path(plot_dir, "candidate_rq1_model_coefficients.png"), fig_dw,
+           width = 140, height = 110, units = "mm", dpi = 300, bg = "white")
+write.csv(jackknife_coefs, file.path(out_dir, "candidate_rq1_model_coefficients.csv"), row.names = FALSE)
+```
+
+[Figure 5: ]{style="color: #2c82c9; font-weight: bold;"} Coefficients of Models 1 to 3 with 95% leave-one-method-out jackknife intervals. Exploratory; not reported in the paper.
+
+```{r jackknife-facts, include=FALSE}
+jk_learn2 <- jackknife_coefs %>% filter(model == "Model 2", term == "diff_learn")
+```
+
+The aggregation and weighting intervals lie well above zero in both Models 2 and 3, consistent with the qapspp results.
+The interval for the role of machine learning in Model 2 runs from `r f2(jk_learn2$lower)` to `r f2(jk_learn2$upper)`, so this more conservative approach does not distinguish that effect from zero even before method-space distance is added, which reinforces the caution about interpreting it.
+
+# 13. Saved Outputs
+
+All CSV exports go to `data/scratch/tables/`. Only numbered publication tables also go to `results/tables/`. Plot files go to `data/scratch/plots/`.
+Rerunning this file replaces its tables and diagnostic plots. Submitted figures are preserved.
+
+```{r save-outputs, class.source = "fold-hide"}
+
+write.csv(results_table,       file.path(out_dir, "rq1_mrm_results.csv"),         row.names = FALSE)
+write.csv(mantel_table,        file.path(out_dir, "rq1_mantel.csv"),              row.names = FALSE)
+write.csv(var_part,            file.path(out_dir, "rq1_variance_partition.csv"),  row.names = FALSE)
+write.csv(uncertainty_draws,   file.path(out_dir, "rq1_uncertainty_draws.csv"),   row.names = FALSE)
+write.csv(uncertainty_summary, file.path(out_dir, "rq1_uncertainty_summary.csv"), row.names = FALSE)
+```
+
+See [the results index](../../results/results_index.csv) for filenames and submission numbering.
+
+# 14. Reproducibility
+
+This is the first of three analyses and should be run before `03-rq2.Rmd` and `04-rq3.Rmd`; RQ3 also reads an output of the RQ2 analysis.
+All three read the same `tract_rankings.csv`, which is the reference set of rankings for the paper.
+The package versions used for this run are listed below.
+
+```{r session-info, class.source = "fold-hide"}
+sessionInfo()
+```
+
+**References**
+
+Dekker, D., Krackhardt, D., & Snijders, T. A. B. (2007). Sensitivity of MRQAP tests to collinearity and autocorrelation conditions. *Psychometrika*, 72(4), 563–581.
+
+Legendre, P., Lapointe, F.-J., & Casgrain, P. (1994). Modeling brain evolution from behavior: A permutational regression approach. *Evolution*, 48(5), 1487–1499.
+
+Lichstein, J. W. (2007). Multiple regression on distance matrices: A multivariate spatial analysis tool. *Plant Ecology*, 188(2), 117–131.
+
+Mantel, N. (1967). The detection of disease clustering and a generalized regression approach. *Cancer Research*, 27(2), 209–220.
+
+### Declaration of Generative AI and AI-Assisted Technologies
+The author used Anthropic's Claude (Opus 5.5) when developing this analysis.
+A connection to RStudio was used to draft and debug the R code.
+The author subsequently reviewed and edited all of that output and takes full responsibility for the content.

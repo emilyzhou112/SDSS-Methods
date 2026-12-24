@@ -1,0 +1,1012 @@
+---
+title: "Set Up | SDSS Methods and Ranking"
+author: "Emily Zhou and Peter Kedron"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    code_folding: show
+    highlight: haddock
+    theme: lumen
+    toc: yes
+    toc_depth: 4
+    toc_float: yes
+    mathjax: null
+    pandoc_args: ["--mathml"]
+urlcolor: blue
+editor_options:
+  markdown:
+    wrap: sentence
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = TRUE, error = FALSE, message = FALSE)
+```
+
+# Settings
+
+```{r packages}
+library(dplyr)
+library(tidyr)
+library(purrr)
+library(sf)
+library(spdep)
+library(ggplot2)
+library(glmnet)
+library(randomForest)
+library(xgboost)
+library(e1071)
+library(mgcv)
+library(here)
+
+options(scipen = 999, digits = 3)
+library(knitr)
+library(kableExtra)
+
+here::i_am("procedure/code/01-methods.Rmd")
+data_dir <- here("data", "derived", "public")
+table_dir <- here("data", "scratch", "tables")
+plot_dir <- here("data", "scratch", "plots")
+dir.create(table_dir, recursive = TRUE, showWarnings = FALSE)
+dir.create(plot_dir, recursive = TRUE, showWarnings = FALSE)
+```
+
+# 1. Introduction
+
+Each research question compares the same 37 rankings of Pennsylvania census tracts.
+This analysis creates those rankings from 18 decision criteria.
+The methods differ in how they combine criteria, use neighboring tracts and learn from adult COPD prevalence.
+
+**What does a rank mean?** Rank 1 indicates the highest priority within a method.
+Tracts with equal scores share the average of their rank positions.
+
+# 2. Data and Criteria
+
+## 2.1 Study inputs
+
+The winter file supplies the criteria and the outcome (`COP`).
+The geometry file supplies tract boundaries for the spatial methods.
+We use `GEOID` to link the two files and check coverage before computing neighbors.
+
+```{r load-data}
+copd <- read.csv(file.path(data_dir, "PA_Winter.csv"),
+                 colClasses = c(GEOID = "character"))
+pa_geom <- st_read(file.path(data_dir, "PA_Final_Geom.geojson"), quiet = TRUE)
+
+# Higher original values mean higher COPD risk
+cost_vars <- c(
+  "Smoking", "Drinking", "Short_Sleep", "Physical_Activity",
+  "neighbor_avg_density", "minority", "aging", "disability",
+  "lst_winter", "Hdensity_pct", "Ldensity_total"
+)
+
+# Lower original values mean higher COPD risk
+benefit_vars <- c(
+  "ndvi_winter", "savi_winter", "evi_winter",
+  "grasses_total", "forest_pct", "wetland_total", "water_total"
+)
+
+all_criteria <- c(cost_vars, benefit_vars)
+target_var <- "COP"
+required_vars <- c("GEOID", all_criteria, target_var)
+meta <- read.csv(file.path(data_dir, "method_metadata.csv"))
+stopifnot(all(required_vars %in% names(copd)), !anyDuplicated(copd$GEOID),
+          !anyDuplicated(pa_geom$GEOID), setequal(copd$GEOID, pa_geom$GEOID))
+```
+
+## 2.2 Tract coverage
+
+```{r study-area}
+study_area <- ggplot(pa_geom) +
+  geom_sf(fill = "#BFDFD2", colour = "#264653", linewidth = 0.08) +
+  theme_void()
+study_area
+ggsave(file.path(plot_dir, "methods_study_area.png"), study_area,
+       width = 7, height = 4, dpi = 300, bg = "white")
+```
+
+[Figure 1.]{style="color: #2c82c9; font-weight: bold;"} Boundaries of the `r format(nrow(copd), big.mark = ",")` Pennsylvania tracts in the study.
+
+## 2.3 Direction and scale
+
+We rescale each criterion to the unit interval across tracts.
+For protective criteria, subtracting the scaled value from one puts all 18 criteria in the same direction.
+Higher values indicate higher priority.
+
+```{r normalize}
+minmax01 <- function(x) {
+  if (all(is.na(x))) return(x)
+  rng <- range(x, na.rm = TRUE)
+  if (rng[1] == rng[2]) return(rep(0, length(x)))
+  (x - rng[1]) / (rng[2] - rng[1])
+}
+
+# Normalize everything so that higher value = higher risk / higher priority
+copd_norm <- copd %>%
+  mutate(GEOID = as.character(GEOID)) %>%
+  mutate(across(all_of(cost_vars), ~ minmax01(.x))) %>%
+  mutate(across(all_of(benefit_vars), ~ 1 - minmax01(.x)))
+```
+
+## 2.4 Spatial neighbors
+
+Queen neighbors share an edge or vertex. Row-standardized weights give each neighboring tract equal influence within a focal tract's neighborhood.
+
+```{r neighbors}
+# Geometry object
+pa_geom_clean <- pa_geom %>%
+  dplyr::select(GEOID, CountyName, geometry) %>%
+  mutate(GEOID = as.character(GEOID)) %>%
+  st_as_sf()
+
+# Analysis sf object
+copd_norm_geo <- copd_norm %>%
+  left_join(pa_geom_clean, by = "GEOID") %>%
+  st_as_sf()
+
+# Spatial neighbors
+nb <- poly2nb(copd_norm_geo, queen = TRUE)
+lw <- nb2listw(nb, style = "W", zero.policy = TRUE)
+```
+
+```{r matrix}
+# Criteria matrix used by many methods
+criteria_matrix <- copd_norm %>%
+  dplyr::select(all_of(all_criteria)) %>%
+  as.matrix()
+
+rownames(criteria_matrix) <- copd_norm$GEOID
+```
+
+# 3. Scoring and Ranking
+
+## 3.1 Weighted sums and ties
+
+The weighted linear combination (WLC) adds each criterion's weighted contribution.
+We use the same ranking function for every method so that the direction and treatment of ties remain consistent.
+
+```{r ranking}
+make_rank <- function(x) {
+  rank(-as.numeric(x), ties.method = "average", na.last = "keep")
+}
+
+weighted_sum_score <- function(X, w) {
+  as.numeric(as.matrix(X) %*% as.numeric(w))
+}
+
+normalize_weights <- function(w) {
+  w <- as.numeric(w)
+  w[is.na(w)] <- 0
+  w[w < 0] <- 0
+
+  if (sum(w) == 0) {
+    w <- rep(1 / length(w), length(w))
+  } else {
+    w <- w / sum(w)
+  }
+
+  w
+}
+```
+
+## 3.2 TOPSIS
+
+TOPSIS compares each tract with two reference profiles.
+One combines the highest observed priority values across criteria and the other combines the lowest.
+A tract receives a higher score as it approaches the high-priority profile and moves away from the low-priority profile.
+
+```{r topsis}
+# TOPSIS implemented directly
+topsis_score <- function(X, w) {
+  X <- as.matrix(X)
+  w <- normalize_weights(w)
+
+  denom <- sqrt(colSums(X^2, na.rm = TRUE))
+  denom[denom == 0] <- 1
+
+  X_norm <- sweep(X, 2, denom, "/")
+  X_w <- sweep(X_norm, 2, w, "*")
+
+  ideal_best <- apply(X_w, 2, max, na.rm = TRUE)
+  ideal_worst <- apply(X_w, 2, min, na.rm = TRUE)
+
+  d_best <- sqrt(rowSums((sweep(X_w, 2, ideal_best, "-"))^2, na.rm = TRUE))
+  d_worst <- sqrt(rowSums((sweep(X_w, 2, ideal_worst, "-"))^2, na.rm = TRUE))
+
+  score <- d_worst / (d_best + d_worst)
+  as.numeric(score)
+}
+
+compute_owa <- function(values, weights) {
+  sorted_vals <- sort(values, decreasing = TRUE)
+  sum(sorted_vals * weights)
+}
+```
+
+## 3.3 PROMETHEE
+
+For each pair of tracts, PROMETHEE converts criterion differences into weighted preferences.
+The net flow measures how strongly a tract outranks others after subtracting the preferences in the opposite direction.
+
+```{r promethee}
+# Simple PROMETHEE II implementation using linear preference
+# Higher criterion value = better / higher priority.
+promethee2_score <- function(X, w, preference_threshold = NULL) {
+  X <- as.matrix(X)
+  n <- nrow(X)
+  k <- ncol(X)
+  w <- normalize_weights(w)
+
+  if (is.null(preference_threshold)) {
+    preference_threshold <- apply(X, 2, sd, na.rm = TRUE)
+    preference_threshold[preference_threshold == 0 | is.na(preference_threshold)] <- 1
+  }
+
+  pref_mat <- matrix(0, n, n)
+
+  for (j in seq_len(k)) {
+    diff_j <- outer(X[, j], X[, j], "-")
+    p_j <- pmax(0, pmin(1, diff_j / preference_threshold[j]))
+    pref_mat <- pref_mat + w[j] * p_j
+  }
+
+  positive_flow <- rowSums(pref_mat) / (n - 1)
+  negative_flow <- colSums(pref_mat) / (n - 1)
+  net_flow <- positive_flow - negative_flow
+
+  as.numeric(net_flow)
+}
+```
+
+## 3.4 ELECTRE
+
+This simplified outranking rule requires sufficient total criterion weight in favor of a tract.
+A large disadvantage on any one criterion can veto the comparison.
+The score counts outgoing outranking relationships minus incoming ones.
+
+```{r electre}
+# Simple ELECTRE-like outranking implementation.
+# This is a simplified version for comparative analysis, not a full ELECTRE III model.
+electre_score <- function(X, w, concordance_cutoff = 0.6, veto_threshold = NULL) {
+  X <- as.matrix(X)
+  n <- nrow(X)
+  k <- ncol(X)
+  w <- normalize_weights(w)
+
+  if (is.null(veto_threshold)) {
+    veto_threshold <- apply(X, 2, sd, na.rm = TRUE)
+    veto_threshold[is.na(veto_threshold) | veto_threshold == 0] <- 1
+  }
+
+  outrank_mat <- matrix(0, n, n)
+
+  for (a in seq_len(n)) {
+    for (b in seq_len(n)) {
+      if (a == b) next
+
+      # Concordance: total weight of criteria where a >= b
+      concordance <- sum(w[X[a, ] >= X[b, ]])
+
+      # Veto: b is much better than a on any criterion
+      veto <- any((X[b, ] - X[a, ]) > veto_threshold)
+
+      outrank_mat[a, b] <- ifelse(concordance >= concordance_cutoff & !veto, 1, 0)
+    }
+  }
+
+  # Net outranking score
+  out_strength <- rowSums(outrank_mat)
+  in_strength <- colSums(outrank_mat)
+  score <- out_strength - in_strength
+
+  as.numeric(score)
+}
+```
+
+# 4. Weighting Schemes
+
+Equal weights give each criterion the same influence. Standard deviation and entropy weights reflect variation across tracts. CRITIC also accounts for correlation among criteria.
+
+Ordered weighted averaging (OWA) applies weights to sorted values in WLC. The TOPSIS, PROMETHEE and ELECTRE variants apply the same vector in fixed criterion order. Proximity adjustment smooths scores using neighboring tracts.
+
+```{r weight-functions}
+# CRITIC weights: high variation + low correlation with other criteria
+critic_weights <- function(X) {
+  X <- as.matrix(X)
+  sds <- apply(X, 2, sd, na.rm = TRUE)
+  corr <- cor(X, use = "pairwise.complete.obs")
+  corr[is.na(corr)] <- 0
+  contrast <- sds * colSums(1 - corr)
+  normalize_weights(contrast)
+}
+
+# Standard-deviation weights
+sd_weights <- function(X) {
+  normalize_weights(apply(X, 2, sd, na.rm = TRUE))
+}
+
+# Entropy weights
+entropy_weights <- function(X) {
+  X <- as.matrix(X)
+  X_shift <- X
+  X_shift[X_shift < 0] <- 0
+
+  X_prop <- apply(X_shift, 2, function(col) {
+    col_sum <- sum(col, na.rm = TRUE)
+    if (col_sum == 0) {
+      rep(1 / length(col), length(col))
+    } else {
+      col / col_sum
+    }
+  })
+
+  n <- nrow(X_prop)
+  k <- 1 / log(n)
+
+  entropy <- apply(X_prop, 2, function(p) {
+    p2 <- ifelse(p == 0, 1e-12, p)
+    -k * sum(p2 * log(p2), na.rm = TRUE)
+  })
+
+  d <- 1 - entropy
+  normalize_weights(d)
+}
+
+# Dirichlet / Monte Carlo synthetic weights
+generate_dirichlet_weights <- function(criteria, n_sims = 500, alpha = 1, seed = 123) {
+  set.seed(seed)
+  k <- length(criteria)
+
+  W <- matrix(
+    rgamma(n_sims * k, shape = alpha, rate = 1),
+    nrow = n_sims,
+    ncol = k
+  )
+
+  W <- W / rowSums(W)
+  colnames(W) <- criteria
+  as.data.frame(W)
+}
+```
+
+## 4.1 Generate the weights
+
+For the Monte Carlo variants, we draw 500 weight vectors from a symmetric Dirichlet distribution and use the same draws for WLC and TOPSIS.
+
+```{r weights}
+# Equal weights
+weights_equal <- rep(1 / length(all_criteria), length(all_criteria))
+names(weights_equal) <- all_criteria
+
+# OWA ordered weights
+K <- length(all_criteria)
+weights_owa <- exp(seq(K, 1))
+weights_owa <- weights_owa / sum(weights_owa)
+
+# Entropy weights, cleaned into function
+weights_entropy <- entropy_weights(criteria_matrix)
+names(weights_entropy) <- all_criteria
+
+# CRITIC weights
+weights_critic <- critic_weights(criteria_matrix)
+names(weights_critic) <- all_criteria
+
+# Standard deviation weights
+weights_sd <- sd_weights(criteria_matrix)
+names(weights_sd) <- all_criteria
+
+# Monte Carlo synthetic weights
+weights_mc <- generate_dirichlet_weights(
+  criteria = all_criteria,
+  n_sims = 500,
+  alpha = 1,
+  seed = 123
+)
+```
+
+# 5. Explicit Aggregation
+
+## 5.1 Weighted linear combination
+
+```{r wlc}
+# WLC + Equal Weights
+copd_norm$wlc_ew <- weighted_sum_score(criteria_matrix, weights_equal)
+copd_norm$wlc_ew_r <- make_rank(copd_norm$wlc_ew)
+
+# WLC + OWA
+copd_norm$wlc_owa <- apply(criteria_matrix, 1, compute_owa, weights = weights_owa)
+copd_norm$wlc_owa_r <- make_rank(copd_norm$wlc_owa)
+```
+
+```{r wlc-spatial}
+# WLC + Proximity Adjusted Weights / spatial lag adjustment
+copd_norm_geo <- copd_norm %>%
+  left_join(pa_geom_clean, by = "GEOID") %>%
+  st_as_sf()
+
+copd_norm_geo$wlc_lag <- lag.listw(lw, copd_norm_geo$wlc_ew, zero.policy = TRUE)
+
+lambda <- 0.3
+
+copd_norm_geo$wlc_paw <- (1 - lambda) * copd_norm_geo$wlc_ew +
+  lambda * copd_norm_geo$wlc_lag
+
+copd_norm_geo$wlc_paw_r <- make_rank(copd_norm_geo$wlc_paw)
+
+# join back
+copd_norm <- copd_norm_geo %>%
+  st_drop_geometry() %>%
+  dplyr::select(wlc_paw, wlc_paw_r, GEOID) %>%
+  mutate(GEOID = as.character(GEOID)) %>%
+  left_join(copd_norm, by = c("GEOID"))
+```
+
+```{r wlc-entropy}
+# WLC + Entropy Weights
+copd_norm$wlc_entropy <- weighted_sum_score(criteria_matrix, weights_entropy)
+copd_norm$wlc_entropy_r <- make_rank(copd_norm$wlc_entropy)
+```
+
+## 5.2 TOPSIS
+
+```{r topsis-base}
+# TOPSIS + Equal Weights
+copd_norm$topsis_ew <- topsis_score(criteria_matrix, weights_equal)
+copd_norm$topsis_ew_r <- make_rank(copd_norm$topsis_ew)
+
+# TOPSIS + OWA
+# This uses the OWA vector as a synthetic weight vector inside TOPSIS.
+copd_norm$topsis_owa <- topsis_score(criteria_matrix, weights_owa)
+copd_norm$topsis_owa_r <- make_rank(copd_norm$topsis_owa)
+```
+
+```{r topsis-spatial}
+# TOPSIS + Proximity Adjusted
+copd_norm_geo <- copd_norm %>%
+  left_join(pa_geom_clean, by = "GEOID") %>%
+  st_as_sf()
+
+copd_norm_geo$topsis_lag <- lag.listw(lw, copd_norm_geo$topsis_ew, zero.policy = TRUE)
+
+copd_norm_geo$topsis_paw <- (1 - lambda) * copd_norm_geo$topsis_ew +
+  lambda * copd_norm_geo$topsis_lag
+
+copd_norm_geo$topsis_paw_r <- make_rank(copd_norm_geo$topsis_paw)
+
+copd_norm <- copd_norm_geo %>%
+  st_drop_geometry() %>%
+  dplyr::select(topsis_paw, topsis_paw_r, GEOID) %>%
+  mutate(GEOID = as.character(GEOID)) %>%
+  left_join(copd_norm, by = c("GEOID"))
+```
+
+```{r data-weights}
+# TOPSIS + Entropy
+copd_norm$topsis_entropy <- topsis_score(criteria_matrix, weights_entropy)
+copd_norm$topsis_entropy_r <- make_rank(copd_norm$topsis_entropy)
+
+# WLC + CRITIC weights
+copd_norm$wlc_critic <- weighted_sum_score(criteria_matrix, weights_critic)
+copd_norm$wlc_critic_r <- make_rank(copd_norm$wlc_critic)
+```
+
+## 5.3 Dispersion and correlation weights
+
+```{r dispersion-weights}
+# TOPSIS + CRITIC weights
+copd_norm$topsis_critic <- topsis_score(criteria_matrix, weights_critic)
+copd_norm$topsis_critic_r <- make_rank(copd_norm$topsis_critic)
+
+# WLC + standard deviation weights
+copd_norm$wlc_sd <- weighted_sum_score(criteria_matrix, weights_sd)
+copd_norm$wlc_sd_r <- make_rank(copd_norm$wlc_sd)
+
+# TOPSIS + standard deviation weights
+copd_norm$topsis_sd <- topsis_score(criteria_matrix, weights_sd)
+copd_norm$topsis_sd_r <- make_rank(copd_norm$topsis_sd)
+```
+
+## 5.4 Monte Carlo rankings
+
+We rank the tracts under each draw and summarize each tract's rank across draws.
+
+```{r wlc-simulation}
+# WLC + Monte Carlo weights
+wlc_mc_scores <- criteria_matrix %*% t(as.matrix(weights_mc))
+wlc_mc_rankings <- apply(wlc_mc_scores, 2, make_rank)
+
+wlc_mc_summary <- as.data.frame(wlc_mc_rankings)
+wlc_mc_summary$GEOID <- copd_norm$GEOID
+
+wlc_mc_summary_long <- wlc_mc_summary %>%
+  pivot_longer(
+    cols = -GEOID,
+    names_to = "simulation",
+    values_to = "rank"
+  ) %>%
+  group_by(GEOID) %>%
+  summarize(
+    wlc_mc_rank_mean = mean(rank, na.rm = TRUE),
+    wlc_mc_rank_sd = sd(rank, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+copd_norm <- copd_norm %>%
+  left_join(wlc_mc_summary_long, by = "GEOID") %>%
+  mutate(wlc_mc_mean_r = rank(wlc_mc_rank_mean, ties.method = "average"))
+```
+
+```{r topsis-simulation}
+# TOPSIS + Monte Carlo weights
+topsis_mc_rankings <- apply(
+  weights_mc,
+  1,
+  function(w) make_rank(topsis_score(criteria_matrix, w))
+)
+
+topsis_mc_summary <- as.data.frame(topsis_mc_rankings)
+topsis_mc_summary$GEOID <- copd_norm$GEOID
+
+topsis_mc_summary_long <- topsis_mc_summary %>%
+  pivot_longer(
+    cols = -GEOID,
+    names_to = "simulation",
+    values_to = "rank"
+  ) %>%
+  group_by(GEOID) %>%
+  summarize(
+    topsis_mc_rank_mean = mean(rank, na.rm = TRUE),
+    topsis_mc_rank_sd = sd(rank, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+copd_norm <- copd_norm %>%
+  left_join(topsis_mc_summary_long, by = "GEOID") %>%
+  mutate(topsis_mc_mean_r = rank(topsis_mc_rank_mean, ties.method = "average"))
+```
+
+## 5.5 Fuzzy aggregation
+
+The geometric mean gives low criterion values a stronger influence on the combined score. A tract needs consistently high values to receive a high score.
+
+```{r fuzzy}
+# Classic fuzzy method
+# Here criteria are already normalized fuzzy membership scores in [0,1].
+# Fuzzy AND-like aggregation uses geometric mean.
+epsilon <- 1e-6
+copd_norm$fuzzy_geom <- exp(rowMeans(log(criteria_matrix + epsilon), na.rm = TRUE))
+copd_norm$fuzzy_geom_r <- make_rank(copd_norm$fuzzy_geom)
+```
+
+# 6. Procedural and Outranking Methods
+
+## 6.1 PROMETHEE and ELECTRE
+
+We calculate net scores under each weighting scheme and apply the same spatial adjustment to the equal-weight scores.
+
+```{r promethee-base}
+# PROMETHEE + Equal Weights
+copd_norm$promethee_ew <- promethee2_score(criteria_matrix, weights_equal)
+copd_norm$promethee_ew_r <- make_rank(copd_norm$promethee_ew)
+
+# PROMETHEE + OWA
+copd_norm$promethee_owa <- promethee2_score(criteria_matrix, weights_owa)
+copd_norm$promethee_owa_r <- make_rank(copd_norm$promethee_owa)
+```
+
+```{r promethee-spatial}
+# PROMETHEE + PAW
+promethee_base <- promethee2_score(criteria_matrix, weights_equal)
+
+copd_norm_geo <- copd_norm %>%
+  left_join(pa_geom_clean, by = "GEOID") %>%
+  st_as_sf()
+
+copd_norm_geo$promethee_base <- promethee_base
+copd_norm_geo$promethee_lag <- lag.listw(lw, promethee_base, zero.policy = TRUE)
+copd_norm_geo$promethee_paw <- (1 - lambda) * promethee_base +
+  lambda * copd_norm_geo$promethee_lag
+copd_norm_geo$promethee_paw_r <- make_rank(copd_norm_geo$promethee_paw)
+
+copd_norm <- copd_norm_geo %>%
+  st_drop_geometry() %>%
+  dplyr::select(promethee_paw, promethee_paw_r, GEOID) %>%
+  mutate(GEOID = as.character(GEOID)) %>%
+  left_join(copd_norm, by = c("GEOID"))
+```
+
+```{r electre-base}
+# PROMETHEE + Entropy
+copd_norm$promethee_entropy <- promethee2_score(criteria_matrix, weights_entropy)
+copd_norm$promethee_entropy_r <- make_rank(copd_norm$promethee_entropy)
+
+# ELECTRE + Equal Weights
+copd_norm$electre_ew <- electre_score(criteria_matrix, weights_equal)
+copd_norm$electre_ew_r <- make_rank(copd_norm$electre_ew)
+
+# ELECTRE + OWA
+copd_norm$electre_owa <- electre_score(criteria_matrix, weights_owa)
+copd_norm$electre_owa_r <- make_rank(copd_norm$electre_owa)
+```
+
+```{r electre-spatial}
+# ELECTRE + PAW
+electre_base <- electre_score(criteria_matrix, weights_equal)
+
+copd_norm_geo <- copd_norm %>%
+  left_join(pa_geom_clean, by = "GEOID") %>%
+  st_as_sf()
+
+copd_norm_geo$electre_base <- electre_base
+copd_norm_geo$electre_lag <- lag.listw(lw, electre_base, zero.policy = TRUE)
+copd_norm_geo$electre_paw <- (1 - lambda) * electre_base +
+  lambda * copd_norm_geo$electre_lag
+copd_norm_geo$electre_paw_r <- make_rank(copd_norm_geo$electre_paw)
+
+copd_norm <- copd_norm_geo %>%
+  st_drop_geometry() %>%
+  dplyr::select(electre_paw, electre_paw_r, GEOID) %>%
+  mutate(GEOID = as.character(GEOID)) %>%
+  left_join(copd_norm, by = c("GEOID"))
+```
+
+```{r threshold}
+# ELECTRE + Entropy
+copd_norm$electre_entropy <- electre_score(criteria_matrix, weights_entropy)
+copd_norm$electre_entropy_r <- make_rank(copd_norm$electre_entropy)
+
+```
+
+## 6.2 Threshold count
+
+For each tract, we count criteria at or above the statewide 75th percentile for that criterion.
+
+```{r threshold-count}
+criterion_thresholds <- apply(criteria_matrix, 2, quantile, probs = 0.75, na.rm = TRUE)
+copd_norm$heuristic_count <- rowSums(sweep(criteria_matrix, 2, criterion_thresholds, ">="), na.rm = TRUE)
+copd_norm$heuristic_count_r <- make_rank(copd_norm$heuristic_count)
+```
+
+# 7. Hybrid Methods
+
+## 7.1 Random forest predictions
+
+The hybrid methods use machine learning to add a criterion, select a subset of criteria or estimate weights.
+First, we fit a random forest to adult COPD prevalence and rescale its fitted values.
+
+```{r hybrid-inputs}
+# ML data frame
+copd_ml <- copd_norm %>%
+  filter(!is.na(.data[[target_var]]))
+
+X <- copd_ml %>%
+  dplyr::select(all_of(all_criteria)) %>%
+  as.matrix()
+
+y <- copd_ml[[target_var]]
+```
+
+```{r hybrid-forest}
+# Random forest model for hybrid methods
+set.seed(123)
+
+rf_fit <- randomForest(
+  x = X,
+  y = y,
+  ntree = 500,
+  importance = TRUE
+)
+
+copd_ml$ml_risk <- predict(rf_fit, newdata = X)
+copd_ml$ml_risk_norm <- minmax01(copd_ml$ml_risk)
+```
+
+We add the fitted value as a nineteenth criterion and apply WLC and TOPSIS with equal weights.
+
+```{r transformed-wlc}
+# ML criterion transform + WLC + EW
+# Idea: train an ML model to predict COPD; use the predicted risk as a transformed “criterion layer,” then aggregate with WLC+EW.
+criteria_ml_transform <- c(all_criteria, "ml_risk_norm")
+weights_equal_ml <- rep(1 / length(criteria_ml_transform), length(criteria_ml_transform))
+names(weights_equal_ml) <- criteria_ml_transform
+
+copd_ml$ml_transform_wlc_ew <- weighted_sum_score(
+  copd_ml %>% dplyr::select(all_of(criteria_ml_transform)),
+  weights_equal_ml
+)
+
+copd_ml$ml_transform_wlc_ew_r <- make_rank(copd_ml$ml_transform_wlc_ew)
+```
+
+```{r transformed-topsis}
+# ML criterion transform + TOPSIS + EW
+copd_ml$ml_transform_topsis_ew <- topsis_score(
+  copd_ml %>% dplyr::select(all_of(criteria_ml_transform)),
+  weights_equal_ml
+)
+
+copd_ml$ml_transform_topsis_ew_r <- make_rank(copd_ml$ml_transform_topsis_ew)
+```
+
+## 7.2 LASSO feature selection
+
+We apply both aggregation rules to the criteria retained by the penalized regression.
+
+```{r selected-wlc}
+# ML feature selection + WLC + EW
+set.seed(123)
+
+cv_lasso_fs <- cv.glmnet(X, y, alpha = 1, family = "gaussian")
+best_lambda_fs <- cv_lasso_fs$lambda.1se
+lasso_fit_fs <- glmnet(X, y, alpha = 1, lambda = best_lambda_fs)
+
+coef_vec <- as.matrix(coef(lasso_fit_fs))
+selected <- rownames(coef_vec)[which(coef_vec[, 1] != 0)]
+selected <- setdiff(selected, "(Intercept)")
+
+if (length(selected) == 0) {
+  cors <- apply(X, 2, function(col) cor(col, y, use = "complete.obs"))
+  selected <- names(sort(abs(cors), decreasing = TRUE))[1:5]
+}
+
+weights_equal_sel <- rep(1 / length(selected), length(selected))
+names(weights_equal_sel) <- selected
+
+copd_ml$ml_fs_wlc_ew <- weighted_sum_score(
+  copd_ml %>% dplyr::select(all_of(selected)),
+  weights_equal_sel
+)
+
+copd_ml$ml_fs_wlc_ew_r <- make_rank(copd_ml$ml_fs_wlc_ew)
+```
+
+```{r selected-topsis}
+# ML feature selection + TOPSIS + EW
+copd_ml$ml_fs_topsis_ew <- topsis_score(
+  copd_ml %>% dplyr::select(all_of(selected)),
+  weights_equal_sel
+)
+
+copd_ml$ml_fs_topsis_ew_r <- make_rank(copd_ml$ml_fs_topsis_ew)
+```
+
+## 7.3 Random forest importance weights
+
+```{r learned-weights}
+# ML-derived weights + WLC
+rf_imp <- importance(rf_fit, type = 1)
+rf_imp <- rf_imp[, 1]
+rf_w <- normalize_weights(rf_imp)
+names(rf_w) <- all_criteria
+
+copd_ml$mlw_rf_wlc <- weighted_sum_score(
+  copd_ml %>% dplyr::select(all_of(all_criteria)),
+  rf_w
+)
+
+copd_ml$mlw_rf_wlc_r <- make_rank(copd_ml$mlw_rf_wlc)
+
+# ML-derived weights + TOPSIS
+copd_ml$mlw_rf_topsis <- topsis_score(
+  copd_ml %>% dplyr::select(all_of(all_criteria)),
+  rf_w
+)
+
+copd_ml$mlw_rf_topsis_r <- make_rank(copd_ml$mlw_rf_topsis)
+```
+
+We also use the importance weights in the geometric mean of the membership scores.
+
+```{r weighted-fuzzy}
+# ML-informed fuzzy
+# Use RF-derived weights with fuzzy geometric aggregation.
+X_fuzzy <- as.matrix(copd_ml %>% dplyr::select(all_of(all_criteria)))
+copd_ml$ml_informed_fuzzy <- exp(as.numeric(log(X_fuzzy + epsilon) %*% rf_w))
+copd_ml$ml_informed_fuzzy_r <- make_rank(copd_ml$ml_informed_fuzzy)
+
+# Join hybrid outputs back
+hybrid_outputs <- copd_ml %>%
+  dplyr::select(
+    GEOID,
+    ml_risk,
+    ml_risk_norm,
+    ml_transform_wlc_ew,
+    ml_transform_wlc_ew_r,
+    ml_transform_topsis_ew,
+    ml_transform_topsis_ew_r,
+    ml_fs_wlc_ew,
+    ml_fs_wlc_ew_r,
+    ml_fs_topsis_ew,
+    ml_fs_topsis_ew_r,
+    mlw_rf_wlc,
+    mlw_rf_wlc_r,
+    mlw_rf_topsis,
+    mlw_rf_topsis_r,
+    ml_informed_fuzzy,
+    ml_informed_fuzzy_r
+  )
+
+copd_norm <- copd_norm %>%
+  left_join(hybrid_outputs, by = "GEOID")
+```
+
+# 8. Predictive and Statistical Methods
+
+These six methods rank tracts by fitted COPD prevalence.
+The predictions describe the study tracts in sample. This comparison does not estimate performance on unseen tracts.
+
+```{r model-inputs}
+df_ml <- copd_norm %>%
+  dplyr::select(GEOID, all_of(target_var), all_of(all_criteria)) %>%
+  drop_na()
+
+X_full <- df_ml %>%
+  dplyr::select(all_of(all_criteria)) %>%
+  as.matrix()
+
+y_full <- df_ml[[target_var]]
+geoid_full <- df_ml$GEOID
+
+set.seed(123)
+
+ml_pred_df <- tibble(GEOID = geoid_full)
+```
+
+## 8.1 Tree ensembles
+
+```{r xgboost}
+# XGBoost
+dtrain_full <- xgb.DMatrix(data = X_full, label = y_full)
+
+mod_xgb_full <- xgboost(
+  data = dtrain_full,
+  nrounds = 300,
+  max_depth = 4,
+  eta = 0.05,
+  objective = "reg:squarederror",
+  verbose = 0
+)
+
+ml_pred_df$pred_xgb <- predict(
+  mod_xgb_full,
+  newdata = xgb.DMatrix(data = X_full)
+)
+
+ml_pred_df$xgb_r <- make_rank(ml_pred_df$pred_xgb)
+```
+
+```{r random-forest}
+# Random Forest
+mod_rf_full <- randomForest(
+  x = X_full,
+  y = y_full,
+  ntree = 500,
+  mtry = floor(sqrt(ncol(X_full))),
+  importance = TRUE
+)
+
+ml_pred_df$pred_rf <- predict(mod_rf_full, X_full)
+ml_pred_df$rf_r <- make_rank(ml_pred_df$pred_rf)
+```
+
+## 8.2 Support vector regression and LASSO
+
+```{r svm}
+# SVM
+mod_svm_full <- svm(
+  x = X_full,
+  y = y_full,
+  type = "eps-regression",
+  kernel = "radial",
+  scale = TRUE
+)
+
+ml_pred_df$pred_svm <- predict(mod_svm_full, X_full)
+ml_pred_df$svm_r <- make_rank(ml_pred_df$pred_svm)
+```
+
+```{r lasso}
+# LASSO
+mod_lasso_full <- cv.glmnet(X_full, y_full, alpha = 1, family = "gaussian")
+
+ml_pred_df$pred_lasso <- as.numeric(
+  predict(mod_lasso_full, newx = X_full, s = "lambda.1se")
+)
+
+ml_pred_df$lasso_r <- make_rank(ml_pred_df$pred_lasso)
+```
+
+## 8.3 Spatially lagged predictors
+
+The SLX model includes each criterion and its neighborhood mean. The order of the spatial weights must match the rows of the predictor matrix.
+
+```{r slx}
+# Spatial lag regression
+# This uses spatially lagged predictors rather than a true spatial-lag outcome model.
+copd_geo_ml <- copd_norm %>%
+  filter(GEOID %in% geoid_full) %>%
+  left_join(pa_geom_clean, by = "GEOID") %>%
+  st_as_sf()
+
+# Make sure order matches df_ml / X_full
+copd_geo_ml <- copd_geo_ml[match(geoid_full, copd_geo_ml$GEOID), ]
+
+nb_ml <- poly2nb(copd_geo_ml, queen = TRUE)
+lw_ml <- nb2listw(nb_ml, style = "W", zero.policy = TRUE)
+
+lagged_criteria <- map_dfc(all_criteria, function(v) {
+  tibble(!!paste0("lag_", v) := lag.listw(lw_ml, copd_geo_ml[[v]], zero.policy = TRUE))
+})
+
+spatial_lag_df <- bind_cols(
+  tibble(COP = y_full),
+  as_tibble(X_full),
+  lagged_criteria
+)
+
+mod_spatial_lag <- lm(COP ~ ., data = spatial_lag_df)
+
+ml_pred_df$pred_spatial_lag <- predict(mod_spatial_lag, newdata = spatial_lag_df)
+ml_pred_df$spatial_lag_r <- make_rank(ml_pred_df$pred_spatial_lag)
+```
+
+## 8.4 Generalized additive model
+
+Smooth terms allow the association between a criterion and COPD prevalence to vary across its observed range.
+
+```{r gam}
+# GAM
+gam_formula <- as.formula(
+  paste(
+    "COP ~",
+    paste(paste0("s(", all_criteria, ", k = 5)"), collapse = " + ")
+  )
+)
+
+mod_gam <- gam(gam_formula, data = df_ml, method = "REML")
+
+ml_pred_df$pred_gam <- predict(mod_gam, newdata = df_ml)
+ml_pred_df$gam_r <- make_rank(ml_pred_df$pred_gam)
+```
+
+```{r combine}
+copd_norm <- copd_norm %>%
+  left_join(ml_pred_df, by = "GEOID")
+```
+
+# 9. Saved Rankings
+
+Use the study coding sheet to order the columns. Each row represents one tract.
+A rank of 1 indicates the highest priority. Keep average ranks for ties.
+
+```{r save-rankings}
+stopifnot(nrow(meta) == 37, !anyDuplicated(meta$method))
+rankings <- copd_norm %>% dplyr::select(GEOID, all_of(meta$method))
+rank_mat <- as.matrix(rankings[, -1])
+stopifnot(nrow(rankings) == 3408, !anyDuplicated(rankings$GEOID),
+          all(is.finite(rank_mat)), all(apply(rank_mat, 2, sd) > 0))
+write.csv(rankings, file.path(data_dir, "tract_rankings.csv"), row.names = FALSE)
+```
+
+The three research questions read `tract_rankings.csv` from `data/derived/public`. The coding sheet determines column order.
+
+```{r method-summary, echo=FALSE}
+method_counts <- meta %>%
+  count(tradition, name = "Methods") %>%
+  mutate(Tradition = recode(tradition, explicit = "Explicit aggregation",
+                            outranking = "Procedural and outranking",
+                            hybrid = "Hybrid", predictive = "Predictive and statistical")) %>%
+  dplyr::select(Tradition, Methods)
+write.csv(method_counts, file.path(table_dir, "methods_by_tradition.csv"), row.names = FALSE)
+method_counts %>% kable() %>%
+  kable_styling(bootstrap_options = c("striped", "hover", "condensed"), full_width = FALSE)
+```
+
+[Table 1.]{style="color: #2c82c9; font-weight: bold;"} Number of ranking methods in each tradition.
+
+# 10. Reproducibility
+
+The simulation and model-fitting chunks set their random seeds before drawing weights or training models.
+
+```{r session-info, class.source = "fold-hide"}
+sessionInfo()
+```

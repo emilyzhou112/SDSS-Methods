@@ -1,0 +1,671 @@
+---
+title: "RQ3 | Method Choice and the Selection of Places"
+author: "Emily Zhou and Peter Kedron"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    code_folding: show
+    highlight: haddock
+    theme: lumen
+    toc: yes
+    toc_depth: 4
+    toc_float: yes
+    mathjax: null
+    pandoc_args: ["--mathml"]
+urlcolor: blue
+editor_options:
+  markdown:
+    wrap: sentence
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = TRUE, error = FALSE, message = FALSE)
+```
+
+# Settings
+
+```{r packages}
+
+# global options
+options(scipen = 999)
+
+library(here)
+library(dplyr)
+library(tidyr)
+library(purrr)
+library(ggplot2)
+library(knitr)
+library(kableExtra)
+library(dendextend)
+
+here::i_am("procedure/code/04-rq3.Rmd")
+data_dir <- here("data", "derived", "public")
+out_dir <- here("data", "scratch", "tables")
+publication_dir <- here("results", "tables")
+dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
+dir.create(publication_dir, recursive = TRUE, showWarnings = FALSE)
+# Keep diagnostic plots separate from the submitted JPEGs.
+plot_dir <- here("data", "scratch", "plots")
+dir.create(plot_dir, recursive = TRUE, showWarnings = FALSE)
+
+themeGrid <- theme_bw() +
+  theme(plot.subtitle = element_text(size = 12, face = "italic"),
+        plot.title = element_text(size = 14, face = "bold"),
+        axis.text.x = element_text(size = 8),
+        axis.text.y = element_text(size = 8),
+        panel.background = element_blank(),
+        panel.border = element_rect(color = "gray", fill = NA, linewidth = 0.8))
+
+# Format numbers for the text: f2, f3 round to 2 or 3 decimal places and keep trailing zeros
+f2 <- function(x) formatC(x, format = "f", digits = 2)
+f3 <- function(x) formatC(x, format = "f", digits = 3)
+n_fmt <- function(x) format(x, big.mark = ",")
+
+categorical_palette <- c("#6EA6C3", "#99CFAB", "#FEE59C", "#DC6D85", "#FFD190", "#F1B6AC")
+pair_colors <- c("Within quadrant" = "#ED8D5A", "Between quadrants" = "#4198AC")
+heat_colors <- c("#4198AC", "#7BC0CD", "#BFDFD2", "#EDEA9F", "#fdc177", "#ED8D5A")
+
+# Save report tables before HTML styling. Return the data to the display pipeline.
+save_working <- function(df, stem) {
+  write.csv(df, file.path(out_dir, paste0(stem, ".csv")), row.names = FALSE)
+  df
+}
+
+# Only numbered manuscript and supplement tables go to the publication folder.
+save_table <- function(df, stem, note = NULL, landscape = FALSE) {
+  save_working(df, stem)
+  write.csv(df, file.path(publication_dir, paste0(stem, ".csv")), row.names = FALSE)
+  if (!is.null(note)) message(note)
+  invisible(df)
+}
+
+```
+
+# 1. Introduction
+
+This analysis examines whether differences among the 37 spatial decision support methods are large enough to change which Pennsylvania census tracts would receive COPD-related public-health attention.
+It addresses the following research question.
+
+**RQ3.** How much do the sets of places selected by different methods differ when only a limited share of places can receive attention?
+
+The original analysis simulated resource constraints by selecting each method's top-ranked tracts at six thresholds and comparing the selections of every pair of methods with the Jaccard index.
+This file reproduces that analysis from the saved rankings, so that RQ1, RQ2 and RQ3 all rest on the same rankings, and adds one descriptive count:
+
+* **Pairwise overlap** (reproduced): the Jaccard overlap between the selections of every method pair at each threshold, summarized for all pairs and, descriptively, for pairs within and between method-space quadrants.
+* **Selection counts** (new): for each tract, the number of methods that select it at each threshold. This shows how many tracts every method would select and how many only some methods would select, for all tracts and for the priority and disagreement clusters from the RQ2 analysis.
+
+During the analysis, we will:
+
+* **Load** the saved rankings, the method metadata and the RQ2 tract clusters.
+* **Select** each method's top-ranked tracts at each threshold, following the original selection rule.
+* **Compare** selections between methods with the Jaccard index, and summarize overlap across thresholds.
+* **Count** how many methods select each tract.
+* **Save** the summaries and the figures for the paper.
+
+No method is rerun; all results come from the saved rankings.
+
+**Keywords:** spatial decision support, multicriteria decision analysis, top-k selection, Jaccard index, resource allocation
+
+# 2. Data
+
+## 2.1 Inputs
+
+The analysis uses three input files (**Table 1**).
+
+```{r inputs-table, echo=FALSE}
+tibble(File = c("`tract_rankings.csv`", "`method_metadata.csv`", "`data/scratch/tables/rq2_tract_summary.csv`"),
+       Contents = c("Saved rankings: one row per census tract (`GEOID`) and one column per method. Rank 1 = highest priority.",
+                    "One row per method, in the same order as the ranking columns: label, tradition, quadrant and component codes.",
+                    "Output of `03-rq2.Rmd`: each tract's Local Moran cluster for overall priority and for disagreement (BH-FDR-adjusted p ≤ 0.05).")) %>%
+  save_working("rq3_report_inputs_table") %>%
+  kable(format = "markdown")
+```
+
+[Table 1: ]{style="color: #2c82c9; font-weight: bold;"} Input files. `03-rq2.Rmd` must be knitted first.
+
+```{r load-data, class.source = "fold-hide"}
+# Load the saved rankings, the method metadata and the RQ2 clusters
+ranking_valid <- read.csv(file.path(data_dir, "tract_rankings.csv"))
+method_space  <- read.csv(file.path(data_dir, "method_metadata.csv"))
+rq2_tracts    <- read.csv(file.path(out_dir, "rq2_tract_summary.csv"))
+```
+
+```{r check-data, include=FALSE}
+# Data checks, run silently: knitting stops with an error if any fails
+n_tracts  <- nrow(ranking_valid)
+n_methods <- nrow(method_space)
+rank_mat  <- as.matrix(dplyr::select(ranking_valid, -GEOID))
+
+stopifnot(
+  !anyDuplicated(ranking_valid$GEOID),
+  all(is.finite(rank_mat)),
+  identical(method_space$method, colnames(rank_mat)),
+  setequal(rq2_tracts$GEOID, ranking_valid$GEOID)
+)
+```
+
+The rankings cover `r n_fmt(n_tracts)` tracts and `r n_methods` methods, giving `r choose(n_methods, 2)` method pairs.
+
+# 3. Specification
+
+## 3.1 Selection Rule
+
+The thresholds and selection rule follow the original analysis exactly.
+At each threshold $p$ (5%, 10%, 20%, 30%, 40% and 50%), each method selects its $k = \text{round}(pN)$ highest-ranked tracts, where $N$ = `r n_fmt(n_tracts)`.
+Every selection therefore contains exactly $k$ tracts.
+When tied ranks straddle the threshold, ties are broken by tract identifier (`GEOID`).
+As a check, the original analysis also formed selections that include every tract tied at the threshold, so that some selections exceed $k$; both versions are reported.
+
+```{r topk-selections}
+topk_scenarios <- tibble(
+  scenario = c("Top 5%", "Top 10%", "Top 20%", "Top 30%", "Top 40%", "Top 50%"),
+  prop = c(0.05, 0.10, 0.20, 0.30, 0.40, 0.50)
+) %>%
+  mutate(k = pmax(1L, round(prop * nrow(ranking_valid))))
+
+selection_long <- ranking_valid %>%
+  pivot_longer(-GEOID, names_to = "method", values_to = "rank") %>%
+  group_by(method) %>%
+  arrange(rank, GEOID, .by_group = TRUE) %>%
+  mutate(selection_order = row_number()) %>%
+  ungroup() %>%
+  crossing(topk_scenarios) %>%
+  group_by(method, scenario) %>%
+  mutate(
+    boundary_rank = rank[match(first(k), selection_order)],
+    selected = selection_order <= k,
+    selected_with_ties = rank <= boundary_rank,
+    at_boundary = rank == boundary_rank
+  ) %>%
+  ungroup()
+
+selection_sizes <- selection_long %>%
+  group_by(method, scenario, prop, k) %>%
+  summarise(n_selected = sum(selected), n_with_ties = sum(selected_with_ties),
+            n_at_boundary = sum(at_boundary),
+            n_boundary_selected = sum(at_boundary & selected), .groups = "drop") %>%
+  mutate(boundary_tie_split = n_boundary_selected < n_at_boundary)
+stopifnot(all(selection_sizes$n_selected == selection_sizes$k))
+```
+
+```{r tie-facts, include=FALSE}
+tie_split <- selection_sizes %>% filter(boundary_tie_split) %>%
+  left_join(dplyr::select(method_space, method, label), by = "method")
+tie_methods <- sort(unique(tie_split$label))
+```
+
+At `r nrow(tie_split)` of the `r nrow(selection_sizes)` method-threshold combinations, tied ranks straddle the threshold and the tract identifier decides which tied tracts are selected.
+These involve `r length(tie_methods)` methods: `r paste(tie_methods, collapse = ", ")`.
+
+## 3.2 Pairwise Overlap
+
+For methods $i$ and $j$, let $S_i^{(k)}$ and $S_j^{(k)}$ be the sets of tracts they select at threshold $k$. Their overlap is the Jaccard index (Jaccard 1912):
+$$
+J_{ij}^{(k)} = \frac{\left| S_i^{(k)} \cap S_j^{(k)} \right|}{\left| S_i^{(k)} \cup S_j^{(k)} \right|}
+$$
+which is 1 when two methods select exactly the same tracts and 0 when they share none.
+Each pair is also labelled as within or between method-space quadrants.
+Quadrants are used here only as a descriptive grouping: in the RQ1 analysis, the association between method-space distance and ranking divergence did not differ significantly between the two groups.
+
+```{r pairwise-overlap}
+pair_index <- t(combn(seq_len(nrow(method_space)), 2))
+comparison_pairs <- tibble(
+  method_i = method_space$method[pair_index[, 1]],
+  method_j = method_space$method[pair_index[, 2]],
+  label_i = method_space$label[pair_index[, 1]],
+  label_j = method_space$label[pair_index[, 2]],
+  quadrant_i = method_space$quadrant[pair_index[, 1]],
+  quadrant_j = method_space$quadrant[pair_index[, 2]]
+) %>%
+  mutate(same_quadrant = quadrant_i == quadrant_j,
+         pair_group = if_else(same_quadrant, "Within quadrant", "Between quadrants"))
+
+# Follow the original SDSS threshold analysis
+pairwise_overlap_one_scenario <- function(selection_df, scenario_name,
+                                          selection_col = "selected") {
+  dat <- selection_df %>% filter(scenario == scenario_name)
+  selected_sets <- setNames(lapply(method_space$method, function(m) {
+    dat$GEOID[dat$method == m & dat[[selection_col]]]
+  }), method_space$method)
+  comparison_pairs %>%
+    dplyr::select(method_i, method_j, label_i, label_j, same_quadrant, pair_group) %>%
+    mutate(
+      intersection_n = map2_int(method_i, method_j,
+        ~ length(intersect(selected_sets[[.x]], selected_sets[[.y]]))),
+      union_n = map2_int(method_i, method_j,
+        ~ length(union(selected_sets[[.x]], selected_sets[[.y]]))),
+      jaccard = intersection_n / union_n,
+      scenario = scenario_name
+    )
+}
+
+pairwise_overlap <- map_dfr(topk_scenarios$scenario,
+  ~ pairwise_overlap_one_scenario(selection_long, .x))
+pairwise_overlap_ties <- map_dfr(topk_scenarios$scenario,
+  ~ pairwise_overlap_one_scenario(selection_long, .x, "selected_with_ties"))
+stopifnot(nrow(pairwise_overlap) == 6 * choose(37, 2),
+          all(is.finite(pairwise_overlap$jaccard)),
+          all(pairwise_overlap$jaccard >= 0 & pairwise_overlap$jaccard <= 1))
+
+pairwise_overlap <- pairwise_overlap %>%
+  mutate(scenario = factor(scenario, levels = topk_scenarios$scenario))
+```
+
+## 3.3 Selection Counts
+
+For each tract and threshold, the **selection count** is the number of methods, out of `r n_methods`, that select the tract.
+A count of `r n_methods` means every method selects it; a count of 1 means only one method does.
+The counts are summarized for all tracts and for the RQ2 cluster groups: tracts in high-priority clusters, and among them those also in low-disagreement or in high-disagreement clusters.
+
+```{r selection-counts}
+selection_counts <- selection_long %>%
+  filter(selected) %>%
+  count(scenario, GEOID, name = "n_methods_selecting") %>%
+  complete(scenario = topk_scenarios$scenario, GEOID = ranking_valid$GEOID,
+           fill = list(n_methods_selecting = 0L)) %>%
+  left_join(topk_scenarios, by = "scenario") %>%
+  left_join(dplyr::select(rq2_tracts, GEOID, priority_cluster_bh, rank_sd_cluster_bh), by = "GEOID") %>%
+  mutate(scenario = factor(scenario, levels = topk_scenarios$scenario))
+stopifnot(nrow(selection_counts) == 6 * n_tracts)
+
+# Cluster groups from the RQ2 analysis
+selection_counts <- selection_counts %>%
+  mutate(group_hp     = priority_cluster_bh == "High-High",
+         group_hp_ld  = group_hp & rank_sd_cluster_bh == "Low-Low",
+         group_hp_hd  = group_hp & rank_sd_cluster_bh == "High-High")
+```
+
+# 4. Results
+
+## 4.1 Overlap Across Thresholds
+
+```{r overlap-summary}
+overlap_summary <- bind_rows(
+  pairwise_overlap %>% mutate(selection_rule = "Exact budget; GEOID tie-break"),
+  pairwise_overlap_ties %>% mutate(selection_rule = "Include all boundary ties")
+) %>%
+  group_by(selection_rule, scenario) %>%
+  summarise(n_pairs = n(), mean_jaccard = mean(jaccard),
+            median_jaccard = median(jaccard), sd_jaccard = sd(jaccard),
+            min_jaccard = min(jaccard), max_jaccard = max(jaccard),
+            q025 = quantile(jaccard, 0.025), q975 = quantile(jaccard, 0.975),
+            .groups = "drop") %>%
+  arrange(selection_rule, match(scenario, topk_scenarios$scenario))
+
+group_summary <- pairwise_overlap %>%
+  group_by(scenario, pair_group) %>%
+  summarise(median_jaccard = median(jaccard), q25 = quantile(jaccard, 0.25),
+            q75 = quantile(jaccard, 0.75), .groups = "drop")
+```
+
+```{r overlap-table, echo=FALSE}
+overlap_summary %>%
+  dplyr::select(`Selection rule` = selection_rule, Threshold = scenario, Median = median_jaccard,
+                Mean = mean_jaccard, Min = min_jaccard, Max = max_jaccard,
+                `2.5th pct` = q025, `97.5th pct` = q975) %>%
+  save_working("rq3_report_overlap_table") %>%
+  kable(digits = 3) %>%
+  kable_styling(bootstrap_options = c("striped", "hover", "condensed"), full_width = FALSE) %>%
+  collapse_rows(columns = 1, valign = "top")
+```
+
+[Table 2: ]{style="color: #2c82c9; font-weight: bold;"} Jaccard overlap across all `r choose(n_methods, 2)` method pairs at each threshold, under the exact-budget rule and with boundary ties included.
+
+```{r group-table, echo=FALSE}
+group_summary %>%
+  mutate(cell = paste0(f2(median_jaccard), " (", f2(q25), "–", f2(q75), ")")) %>%
+  dplyr::select(Threshold = scenario, pair_group, cell) %>%
+  pivot_wider(names_from = pair_group, values_from = cell) %>%
+  save_working("rq3_report_group_table") %>%
+  kable() %>%
+  kable_styling(bootstrap_options = c("striped", "hover", "condensed"), full_width = FALSE)
+```
+
+[Table 3: ]{style="color: #2c82c9; font-weight: bold;"} Median Jaccard overlap (interquartile range) for method pairs within and between quadrants, exact-budget rule.
+
+```{r overlap-facts, include=FALSE}
+os <- overlap_summary %>% filter(selection_rule == "Exact budget; GEOID tie-break")
+gs <- function(s, g) group_summary$median_jaccard[group_summary$scenario == s & group_summary$pair_group == g]
+t10 <- pairwise_overlap %>% filter(scenario == "Top 10%")
+n_hi10 <- sum(t10$jaccard > 0.9); n_lo10 <- sum(t10$jaccard < 0.05)
+```
+
+Median overlap across all pairs rises from `r f2(os$median_jaccard[1])` at the top 5% to `r f2(os$median_jaccard[6])` at the top 50%.
+At the top 10%, overlap ranges from `r f2(min(t10$jaccard))` to `r f2(max(t10$jaccard))`; `r n_hi10` pairs exceed 0.9 and `r n_lo10` fall below 0.05.
+Between quadrants, the median rises from `r f2(gs("Top 5%", "Between quadrants"))` to `r f2(gs("Top 50%", "Between quadrants"))`; within quadrants, it rises from `r f2(gs("Top 5%", "Within quadrant"))` to `r f2(gs("Top 20%", "Within quadrant"))` at the top 20% and then levels off at about `r f2(gs("Top 50%", "Within quadrant"))`.
+
+```{r overlap-boxplots, echo=FALSE, fig.width = 10, fig.height = 5.5, dpi = 300}
+p_overlap_groups <- ggplot(pairwise_overlap, aes(x = scenario, y = jaccard, fill = pair_group)) +
+  geom_boxplot(alpha = 0.8, outlier.alpha = 0.3) +
+  scale_fill_manual(values = pair_colors) +
+  scale_y_continuous(limits = c(0, 1)) +
+  labs(title = "Selection Overlap Within and Between Quadrants",
+       x = "Selection threshold", y = "Jaccard overlap", fill = "Method pair") +
+  themeGrid
+p_overlap_groups
+
+ggsave(file.path(plot_dir, "fig4_rq3_overlap_boxplots.svg"), p_overlap_groups, width = 10, height = 5.5, dpi = 300)
+```
+
+[Figure 1: ]{style="color: #2c82c9; font-weight: bold;"} Jaccard overlap between the selections of method pairs within and between quadrants, by threshold.
+
+## 4.2 Overlap at the Top 10%
+
+**Figure 2** shows the overlap between every pair of methods at the top 10%.
+As in the original analysis, methods are grouped by quadrant and, within each quadrant, ordered by average-linkage hierarchical clustering of the decision-space distances ($1 - \rho$).
+
+```{r heatmap, fig.width = 13, fig.height = 11, dpi = 300}
+rank_mat_named <- rank_mat
+spearman_mat <- cor(rank_mat_named, method = "spearman", use = "everything")
+decision_hc  <- hclust(as.dist(1 - spearman_mat), method = "average")
+
+# Follow the original SDSS threshold analysis
+cluster_order <- method_space$method[decision_hc$order]
+heatmap_order <- method_space %>%
+  mutate(quadrant_order = match(quadrant, c("Q1", "Q2", "Q3", "Q4")),
+         cluster_order = match(method, cluster_order)) %>%
+  arrange(quadrant_order, cluster_order)
+method_order <- heatmap_order$method
+method_labels <- setNames(method_space$label, method_space$method)
+quadrant_sizes <- rle(as.character(heatmap_order$quadrant))$lengths
+quadrant_ends <- head(cumsum(quadrant_sizes), -1)
+
+make_overlap_heatmap <- function(scenario_name, within_quadrant_only = FALSE) {
+  dat <- pairwise_overlap %>% filter(scenario == scenario_name)
+  overlap_full <- bind_rows(
+    dat %>% dplyr::select(method_i, method_j, jaccard),
+    dat %>% rename(old_i = method_i, old_j = method_j) %>%
+      transmute(method_i = old_j, method_j = old_i, jaccard),
+    tibble(method_i = method_order, method_j = method_order, jaccard = 1)
+  ) %>%
+    mutate(method_i = factor(method_i, levels = method_order),
+           method_j = factor(method_j, levels = rev(method_order)))
+  stopifnot(nrow(overlap_full) == 37^2, !anyNA(overlap_full$jaccard))
+  # Keep the full grid and all labels; blank only between-quadrant cells.
+  if (within_quadrant_only) {
+    quadrant_lookup <- setNames(method_space$quadrant, method_space$method)
+    same_quadrant <- quadrant_lookup[as.character(overlap_full$method_i)] ==
+      quadrant_lookup[as.character(overlap_full$method_j)]
+    stopifnot(!anyNA(same_quadrant))
+    overlap_full$jaccard[!same_quadrant] <- NA_real_
+  }
+  ggplot(overlap_full, aes(x = method_i, y = method_j, fill = jaccard)) +
+    geom_tile(color = "white", linewidth = 0.15) +
+    geom_vline(xintercept = quadrant_ends + 0.5, color = "grey35", linewidth = 0.5) +
+    geom_hline(yintercept = length(method_order) - quadrant_ends + 0.5,
+               color = "grey35", linewidth = 0.5) +
+    scale_fill_gradientn(colors = heat_colors, limits = c(0, 1), na.value = "white", name = "Jaccard\noverlap") +
+    scale_x_discrete(labels = method_labels) +
+    scale_y_discrete(labels = method_labels) +
+    coord_equal() + theme_minimal() +
+    theme(axis.text.x = element_text(angle = 55, hjust = 1, size = 7),
+          axis.text.y = element_text(size = 7), panel.grid = element_blank()) +
+    labs(x = NULL, y = NULL)
+}
+p_heat10 <- make_overlap_heatmap("Top 10%") +
+  labs(title = "Pairwise Selection Overlap: Top 10%",
+       subtitle = "Grouped by quadrant (Q1–Q4); clustering order within each quadrant")
+p_heat10
+```
+
+[Figure 2: ]{style="color: #2c82c9; font-weight: bold;"} Jaccard overlap between the top-10% selections of every pair of methods. Lines separate the quadrants.
+
+**Figure 3** repeats the top-10% heatmap with between-quadrant comparisons left blank, so that overlap among methods in the same quadrant can be read directly. This figure is a diagnostic.
+
+```{r heatmap-within, fig.width = 13, fig.height = 11, dpi = 300}
+p_heat10_within <- make_overlap_heatmap("Top 10%", within_quadrant_only = TRUE) +
+  labs(title = "Pairwise Selection Overlap Within Quadrants: Top 10%",
+       subtitle = "Between-quadrant comparisons blank; clustering order within each quadrant")
+p_heat10_within
+```
+
+[Figure 3: ]{style="color: #2c82c9; font-weight: bold;"} Jaccard overlap between the top-10% selections of methods in the same quadrant. Between-quadrant cells are blank.
+
+**Table 4** summarizes overlap among methods that share an aggregation rule and differ only in weighting scheme.
+
+```{r shared-aggregation, echo=FALSE}
+base_methods <- method_space %>% filter(learning_role == "none")
+shared_agg <- t10 %>%
+  inner_join(dplyr::select(base_methods, method_i = method, agg_i = agg, w_i = weight), by = "method_i") %>%
+  inner_join(dplyr::select(base_methods, method_j = method, agg_j = agg, w_j = weight), by = "method_j") %>%
+  filter(agg_i == agg_j) %>%
+  mutate(owa_pair = w_i == "owa" | w_j == "owa")
+shared_agg_table <- shared_agg %>%
+  group_by(`Aggregation rule` = agg_i) %>%
+  summarise(Pairs = n(),
+            `All pairs: median (range)` = paste0(f2(median(jaccard)), " (", f2(min(jaccard)), "–", f2(max(jaccard)), ")"),
+            `Pairs without OWA: median` = f2(median(jaccard[!owa_pair])),
+            `Pairs with OWA: median` = f2(median(jaccard[owa_pair])),
+            .groups = "drop") %>%
+  filter(Pairs > 1)
+shared_agg_table %>%
+  kable() %>%
+  kable_styling(bootstrap_options = c("striped", "hover", "condensed"), full_width = FALSE)
+```
+
+[Table 4: ]{style="color: #2c82c9; font-weight: bold;"} Top-10% overlap among non-learning methods that share an aggregation rule. "With OWA" pairs include the OWA variant of that rule. For TOPSIS, PROMETHEE and ELECTRE, the OWA weight vector is applied in fixed criterion order rather than as ordered aggregation.
+
+## 4.3 Selection Counts
+
+```{r count-summary}
+count_summary <- selection_counts %>%
+  group_by(scenario, k) %>%
+  summarise(`Selected by all methods` = sum(n_methods_selecting == n_methods),
+            `Selected by a majority` = sum(n_methods_selecting > n_methods / 2),
+            `Selected by at least one` = sum(n_methods_selecting >= 1),
+            .groups = "drop")
+
+group_counts <- selection_counts %>%
+  filter(scenario == "Top 10%") %>%
+  summarise(across(c(group_hp, group_hp_ld, group_hp_hd),
+                   list(n = ~ sum(.x),
+                        all = ~ sum(.x & n_methods_selecting == n_methods),
+                        median = ~ median(n_methods_selecting[.x]),
+                        min = ~ min(n_methods_selecting[.x]),
+                        max = ~ max(n_methods_selecting[.x]))))
+```
+
+```{r count-table, echo=FALSE}
+count_summary %>%
+  rename(Threshold = scenario, `Budget (k)` = k) %>%
+  save_working("rq3_report_count_table") %>%
+  kable(format.args = list(big.mark = ",")) %>%
+  kable_styling(bootstrap_options = c("striped", "hover", "condensed"), full_width = FALSE)
+```
+
+[Table 5: ]{style="color: #2c82c9; font-weight: bold;"} Number of tracts selected by all `r n_methods` methods, by a majority, and by at least one method, at each threshold.
+
+```{r group-count-table, echo=FALSE}
+tibble(Group = c("High-priority clusters", "…and low-disagreement clusters", "…and high-disagreement clusters"),
+       Tracts = c(group_counts$group_hp_n, group_counts$group_hp_ld_n, group_counts$group_hp_hd_n),
+       `Selected by all methods` = c(group_counts$group_hp_all, group_counts$group_hp_ld_all, group_counts$group_hp_hd_all),
+       `Methods selecting: median` = c(group_counts$group_hp_median, group_counts$group_hp_ld_median, group_counts$group_hp_hd_median),
+       `Methods selecting: range` = paste(c(group_counts$group_hp_min, group_counts$group_hp_ld_min, group_counts$group_hp_hd_min), "–",
+                                          c(group_counts$group_hp_max, group_counts$group_hp_ld_max, group_counts$group_hp_hd_max))) %>%
+  save_working("rq3_report_group_count_table") %>%
+  kable() %>%
+  kable_styling(bootstrap_options = c("striped", "hover", "condensed"), full_width = FALSE)
+```
+
+[Table 6: ]{style="color: #2c82c9; font-weight: bold;"} Selection counts at the top 10% for tracts in the RQ2 clusters (BH-FDR-adjusted p ≤ 0.05).
+
+```{r count-plot, echo=FALSE, fig.width = 9, fig.height = 5, dpi = 300}
+rq3_selection_histogram <- selection_counts %>%
+  filter(scenario == "Top 10%", n_methods_selecting > 0) %>%
+  ggplot(aes(n_methods_selecting)) +
+  geom_histogram(binwidth = 1, fill = "#4198AC", color = "white") +
+  scale_x_continuous(breaks = c(1, seq(5, n_methods, 5), n_methods)) +
+  labs(title = "How Many Methods Select Each Tract: Top 10%",
+       subtitle = "Tracts selected by at least one method",
+       x = "Number of methods selecting the tract", y = "Tracts") +
+  themeGrid
+rq3_selection_histogram
+ggsave(file.path(plot_dir, "rq3_selection_histogram.png"), rq3_selection_histogram, width = 9, height = 5, dpi = 300, bg = "white")
+```
+
+[Figure 4: ]{style="color: #2c82c9; font-weight: bold;"} Distribution of selection counts at the top 10% among tracts selected by at least one method.
+
+```{r count-facts, include=FALSE}
+c10 <- count_summary %>% filter(scenario == "Top 10%")
+c50 <- count_summary %>% filter(scenario == "Top 50%")
+```
+
+At the top 10% (a budget of `r n_fmt(c10$k)` tracts), `r c10[["Selected by all methods"]]` tract(s) are selected by all `r n_methods` methods, `r n_fmt(c10[["Selected by a majority"]])` by a majority, and `r n_fmt(c10[["Selected by at least one"]])` by at least one.
+Of the `r group_counts$group_hp_ld_n` tracts in both high-priority and low-disagreement clusters, `r group_counts$group_hp_ld_all` are selected by every method; the median tract is selected by `r group_counts$group_hp_ld_median` methods.
+
+# 5. Saved Outputs
+
+All CSV exports go to `data/scratch/tables/`. Only numbered publication tables also go to `results/tables/`. Plot files go to `data/scratch/plots/`.
+
+```{r save-outputs, class.source = "fold-hide"}
+
+
+
+write.csv(overlap_summary,  file.path(out_dir, "rq3_overlap_summary.csv"),  row.names = FALSE)
+write.csv(group_summary,    file.path(out_dir, "rq3_overlap_by_quadrant_group.csv"), row.names = FALSE)
+write.csv(pairwise_overlap, file.path(out_dir, "rq3_pairwise_overlap.csv"), row.names = FALSE)
+write.csv(count_summary,    file.path(out_dir, "rq3_selection_count_summary.csv"), row.names = FALSE)
+write.csv(selection_counts %>% dplyr::select(GEOID, scenario, k, n_methods_selecting, priority_cluster_bh, rank_sd_cluster_bh),
+          file.path(out_dir, "rq3_selection_counts_by_tract.csv"), row.names = FALSE)
+write.csv(shared_agg, file.path(out_dir, "rq3_shared_aggregation_pairs.csv"), row.names = FALSE)
+write.csv(shared_agg_table, file.path(out_dir, "rq3_shared_aggregation_overlap.csv"), row.names = FALSE)
+```
+
+## 5.1 Figures for the Paper
+
+The top-10% heatmap and overlap boxplots correspond to Figures 3 and 4. The within-quadrant heatmap is a diagnostic.
+
+```{r paper-figures}
+ggsave(file.path(plot_dir, "fig3_rq3_overlap_heatmap_top10.png"),
+       make_overlap_heatmap("Top 10%"), width = 11, height = 10, dpi = 300, bg = "white")
+ggsave(file.path(plot_dir, "fig4_rq3_overlap_by_threshold.png"),
+       p_overlap_groups + labs(title = NULL), width = 9, height = 5, dpi = 300, bg = "white")
+ggsave(file.path(plot_dir, "figS_rq3_overlap_heatmap_top10_within_quadrant.png"),
+       make_overlap_heatmap("Top 10%", within_quadrant_only = TRUE), width = 11, height = 10, dpi = 300, bg = "white")
+```
+
+# 6. Diagnostic clustering and supplementary tables
+
+The dendrogram is a diagnostic. Tables S8–S10 accompany the submitted supplement.
+
+## 6.1 Diagnostic: Hierarchical Clustering of the Methods
+
+The dendrogram uses `decision_hc`, the same average-linkage clustering of decision-space distances ($1 - \rho$) that orders the heatmaps above.
+The heatmaps additionally group methods by quadrant, so their order differs from the dendrogram's leaf order; the clustering itself is identical.
+
+```{r paper-figS1, fig.width = 7.48, fig.height = 7.87, dpi = 300}
+trad_labels <- c(explicit   = "Explicit aggregation-based MCDA",
+                 outranking = "Procedural and outranking MCDA",
+                 predictive = "Predictive and statistical",
+                 hybrid     = "Hybrid ML–MCDA")
+trad_colors <- setNames(c("#4198AC", "#ED8D5A", "#264653", "#ECB66C"), trad_labels)
+trad_shapes <- setNames(c(21, 24, 22, 23), trad_labels)
+
+# Same clustering object as the heatmap
+stopifnot(identical(decision_hc$method, "average"), length(decision_hc$order) == n_methods)
+dend_data <- dendextend::as.ggdend(as.dendrogram(decision_hc))
+dend_segs <- dend_data$segments
+dend_leaves <- dend_data$labels %>%
+  rename(method = label) %>%
+  left_join(dplyr::select(method_space, method, label, tradition), by = "method") %>%
+  mutate(tradition_label = factor(trad_labels[tradition], levels = trad_labels))
+stopifnot(nrow(dend_leaves) == n_methods, !anyNA(dend_leaves$label))
+
+max_h <- max(dend_segs$y)
+figS1 <- ggplot() +
+  geom_segment(data = dend_segs, aes(x = x, y = y, xend = xend, yend = yend),
+               linewidth = 0.35, colour = "grey30") +
+  geom_point(data = dend_leaves, aes(x = x, y = 0, fill = tradition_label, shape = tradition_label),
+             colour = "grey15", size = 2, stroke = 0.3) +
+  geom_text(data = dend_leaves, aes(x = x, y = -0.012 * max_h, label = label),
+            hjust = 0, size = 2.3, colour = "grey15") +
+  coord_flip() +
+  scale_y_reverse(limits = c(max_h * 1.02, -0.55 * max_h),
+                  breaks = pretty(c(0, max_h)), expand = c(0, 0)) +
+  scale_x_continuous(expand = expansion(add = 0.8)) +
+  scale_fill_manual(values = trad_colors, name = NULL) +
+  scale_shape_manual(values = trad_shapes, name = NULL) +
+  labs(y = "Decision-space distance (1 − ρ), average linkage", x = NULL) +
+  theme_bw() +
+  theme(panel.grid = element_blank(), axis.text.y = element_blank(), axis.ticks.y = element_blank(),
+        axis.text.x = element_text(size = 7), axis.title.x = element_text(size = 8),
+        panel.border = element_blank(), axis.line.x = element_line(colour = "grey40", linewidth = 0.3),
+        legend.position = "bottom", legend.text = element_text(size = 7)) +
+  guides(fill = guide_legend(nrow = 2), shape = guide_legend(nrow = 2))
+figS1
+
+ggsave(file.path(plot_dir, "rq3_diagnostic_dendrogram.png"), figS1,
+           width = 190, height = 200, units = "mm", dpi = 300, bg = "white")
+```
+
+[Diagnostic: ]{style="color: #2c82c9; font-weight: bold;"} Average-linkage hierarchical clustering of the 37 methods on decision-space distance (1 − Spearman ρ). Methods that join at smaller distances produce more similar rankings. Symbols mark methodological tradition.
+
+## 6.2 Table S8: Overlap Among Methods Sharing an Aggregation Rule
+
+```{r paper-tabS8}
+tabS8_note <- paste0(
+  "Jaccard overlap of top-10% selections (k = ", n_fmt(topk_scenarios$k[topk_scenarios$scenario == "Top 10%"]),
+  " tracts) among non-learning methods that share an aggregation rule and differ in weighting scheme. ",
+  "\"With OWA\" pairs include the OWA variant of that rule. For TOPSIS, PROMETHEE and ELECTRE, the OWA weight ",
+  "vector is applied in fixed criterion order rather than to each tract's sorted values (ordered aggregation), ",
+  "which explains why their OWA variants diverge from the other variants.")
+save_table(shared_agg_table, "tabS8_rq3_shared_aggregation_overlap", note = tabS8_note)
+knitr::kable(shared_agg_table)
+```
+
+## 6.3 Table S10: Selection Counts
+
+Panel A counts tracts by how many methods select them at each threshold; Panel B summarizes the top-10% counts for the RQ2 cluster groups.
+
+```{r paper-tabS10}
+tabS10_a <- count_summary %>%
+  transmute(Threshold = as.character(scenario), `Budget (k tracts)` = n_fmt(k),
+            `Selected by all methods` = n_fmt(`Selected by all methods`),
+            `Selected by a majority` = n_fmt(`Selected by a majority`),
+            `Selected by at least one` = n_fmt(`Selected by at least one`))
+
+tabS10_b <- tibble(
+  Group = c("High-priority clusters", "High priority and low disagreement", "High priority and high disagreement"),
+  Tracts = c(group_counts$group_hp_n, group_counts$group_hp_ld_n, group_counts$group_hp_hd_n),
+  `Selected by all methods` = c(group_counts$group_hp_all, group_counts$group_hp_ld_all, group_counts$group_hp_hd_all),
+  `Methods selecting: median` = c(group_counts$group_hp_median, group_counts$group_hp_ld_median, group_counts$group_hp_hd_median),
+  `Methods selecting: range` = paste0(c(group_counts$group_hp_min, group_counts$group_hp_ld_min, group_counts$group_hp_hd_min), "–",
+                                      c(group_counts$group_hp_max, group_counts$group_hp_ld_max, group_counts$group_hp_hd_max)))
+
+tabS10_note <- paste0(
+  "Panel A: number of tracts (of ", n_fmt(n_tracts), ") selected by all ", n_methods, " methods, by a majority (more than ",
+  floor(n_methods / 2), "), and by at least one method at each threshold (exact budget; ties broken by tract identifier). ",
+  "Panel B: top-10% selection counts for tracts in RQ2 Local Moran clusters (BH-FDR-adjusted p ≤ 0.05); ",
+  "high priority = High-High cluster of overall priority; low/high disagreement = Low-Low/High-High cluster of rank SD.")
+
+# Two CSVs (one per panel)
+save_table(tabS10_a, "tabS10_rq3_selection_counts_panelA")
+save_table(tabS10_b, "tabS10_rq3_selection_counts_panelB")
+knitr::kable(tabS10_a); knitr::kable(tabS10_b)
+```
+
+## 6.4 Table S9: Overlap Summary, Exact Budget and Ties Included
+
+```{r paper-tabS9}
+tabS9 <- overlap_summary %>%
+  transmute(`Selection rule` = selection_rule, Threshold = as.character(scenario),
+            Median = f3(median_jaccard), Mean = f3(mean_jaccard),
+            Min = f3(min_jaccard), Max = f3(max_jaccard),
+            `2.5th percentile` = f3(q025), `97.5th percentile` = f3(q975))
+tabS9_note <- paste0(
+  "Jaccard overlap across all ", choose(n_methods, 2), " method pairs. Exact budget: each method selects exactly k tracts, ",
+  "with ties at the threshold broken by tract identifier. Include all boundary ties: every tract tied with the k-th ",
+  "ranked tract is selected.")
+save_table(tabS9, "tabS9_rq3_overlap_summary", note = tabS9_note)
+knitr::kable(tabS9)
+```
+
+**References**
+
+Jaccard, P. (1912). The distribution of the flora in the alpine zone. *New Phytologist*, 11(2), 37–50.
+
+### Declaration of Generative AI and AI-Assisted Technologies
+The author used Anthropic's Claude (Opus 5.5) when developing this analysis.
+A connection to RStudio was used to draft and debug the R code.
+The author subsequently reviewed and edited all of that output and takes full responsibility for the content.
+

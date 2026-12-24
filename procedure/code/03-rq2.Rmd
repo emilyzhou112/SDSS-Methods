@@ -1,0 +1,673 @@
+---
+title: "RQ2 | The Geography of Methodological Disagreement"
+author: "Emily Zhou and Peter Kedron"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    code_folding: show
+    highlight: haddock
+    theme: lumen
+    toc: yes
+    toc_depth: 4
+    toc_float: yes
+    mathjax: null
+    pandoc_args: ["--mathml"]
+urlcolor: blue
+editor_options:
+  markdown:
+    wrap: sentence
+---
+
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = TRUE, error = FALSE, message = FALSE)
+```
+
+# Settings
+
+```{r packages}
+
+# global options
+options(scipen = 999)
+
+library(here)
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+library(knitr)
+library(kableExtra)
+library(sf)
+library(spdep)
+library(cowplot)
+
+here::i_am("procedure/code/03-rq2.Rmd")
+data_dir <- here("data", "derived", "public")
+out_dir <- here("data", "scratch", "tables")
+publication_dir <- here("results", "tables")
+dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
+dir.create(publication_dir, recursive = TRUE, showWarnings = FALSE)
+# Keep diagnostic plots separate from the submitted JPEGs.
+plot_dir <- here("data", "scratch", "plots")
+dir.create(plot_dir, recursive = TRUE, showWarnings = FALSE)
+
+themeGrid <- theme_bw() +
+  theme(plot.subtitle = element_text(size = 12, face = "italic"),
+        plot.title = element_text(size = 14, face = "bold"),
+        axis.text.x = element_text(size = 8),
+        axis.text.y = element_text(size = 8),
+        panel.background = element_blank(),
+        panel.border = element_rect(color = "gray", fill = NA, linewidth = 0.8))
+
+# Format numbers for the text: f2, f3 round to 2 or 3 decimal places and keep trailing zeros
+f1 <- function(x) formatC(x, format = "f", digits = 1)
+f2 <- function(x) formatC(x, format = "f", digits = 2)
+f3 <- function(x) formatC(x, format = "f", digits = 3)
+pct <- function(x) paste0(formatC(100 * x, format = "f", digits = 1), "%")
+n_fmt <- function(x) format(x, big.mark = ",")
+
+# Map palettes shared with the paper figures
+map_blues <- c("#EFF7FA", "#BFDDE5", "#7BC0CD", "#4198AC", "#264653")
+lisa_palette <- c("High-High" = "#ED8D5A", "Low-Low" = "#4198AC",
+                  "High-Low" = "#ECB66C", "Low-High" = "#BFDFD2",
+                  "Not significant" = "#ebebeb", "No neighbors" = "grey50")
+
+# Save report tables before HTML styling. Return the data to the display pipeline.
+save_working <- function(df, stem) {
+  write.csv(df, file.path(out_dir, paste0(stem, ".csv")), row.names = FALSE)
+  df
+}
+
+# Only numbered manuscript and supplement tables go to the publication folder.
+save_table <- function(df, stem, note = NULL, landscape = FALSE) {
+  save_working(df, stem)
+  write.csv(df, file.path(publication_dir, paste0(stem, ".csv")), row.names = FALSE)
+  if (!is.null(note)) message(note)
+  invisible(df)
+}
+
+```
+
+# 1. Introduction
+
+The RQ1 analysis showed that the 37 spatial decision support methods compared in this study produce substantially different rankings of Pennsylvania census tracts for COPD-related public-health attention, and that these differences follow mainly from the methods' aggregation rules and weighting schemes.
+Divergence measured across all tracts at once, however, says nothing about where in the state the methods disagree.
+For planning, the location of disagreement matters: a tract that every method places near the top is a robust priority, whereas a tract whose rank depends on the method chosen is a contestable one.
+This file addresses the second research question of the study.
+
+**RQ2.** Where does disagreement among methods concentrate geographically, and how does it relate to the overall priority that the methods assign?
+
+Each tract is summarized by two quantities computed across the 37 rankings: its overall priority (the mean of its ranks, reversed so that larger values mean higher priority) and the disagreement among methods (the standard deviation of its ranks).
+Local Moran's I then identifies statistically significant spatial clusters of each quantity, and the two sets of clusters are compared, by count, by county and by area.
+Because the standard deviation of a tract's ranks is mathematically limited for tracts that all methods place near the top or bottom, the analysis then checks how strongly that ceiling shapes the disagreement measure, and repeats the cluster analysis with a relative measure that scales each tract's disagreement by its maximum attainable value.
+
+**Keywords:** spatial decision support, multicriteria decision analysis, Local Moran's I, methodological disagreement, Bhatia–Davis inequality
+
+## 1.1 Data
+
+The analysis uses two input files (**Table 1**).
+The rankings are the same reference rankings used in the RQ1 and RQ3 analyses, and the methods are not rerun here.
+
+```{r inputs-table, echo=FALSE}
+tibble(File = c("`tract_rankings.csv`", "`PA_Final_Geom.geojson`"),
+       Contents = c("Rankings of the census tracts by each method: one row per tract (`GEOID`) and one column per method. Rank 1 = highest priority; tied scores receive their average rank.",
+                    "Census tract polygons for Pennsylvania with county names, keyed on `GEOID`. Used to define neighbors, compute areas and draw maps.")) %>%
+  save_working("rq2_report_inputs_table") %>%
+  kable(format = "markdown")
+```
+
+[Table 1: ]{style="color: #2c82c9; font-weight: bold;"} Input files.
+
+```{r load-data, class.source = "fold-hide"}
+# Load the rankings
+rankings <- read.csv(file.path(data_dir, "tract_rankings.csv"), colClasses = c(GEOID = "character"))
+
+# Rankings as a matrix: tracts in rows (named by GEOID), methods in columns
+rank_mat <- as.matrix(rankings[, -1])
+rownames(rank_mat) <- rankings$GEOID
+
+# Tract geometry with county names
+pa_geom <- st_read(file.path(data_dir, "PA_Final_Geom.geojson"), quiet = TRUE)
+pa_geom_clean <- pa_geom %>%
+  dplyr::select(GEOID, CountyName, geometry) %>%
+  mutate(GEOID = as.character(GEOID)) %>%
+  st_as_sf()
+```
+
+```{r check-data, include=FALSE}
+# Data checks, run silently: knitting stops with an error if any fails
+n_tracts  <- nrow(rank_mat)
+n_methods <- ncol(rank_mat)
+
+stopifnot(
+  !anyDuplicated(rankings$GEOID),
+  all(is.finite(rank_mat)),
+  all(apply(rank_mat, 2, min) >= 1), all(apply(rank_mat, 2, max) <= n_tracts),
+  all(apply(rank_mat, 2, sd) > 0),
+  all(rankings$GEOID %in% pa_geom_clean$GEOID),
+  !anyDuplicated(pa_geom_clean$GEOID)
+)
+```
+
+The rankings cover `r n_fmt(n_tracts)` census tracts and `r n_methods` methods, and every tract has a matching polygon.
+
+# 2. Overall Priority and Disagreement for Each Tract
+
+The first step is to reduce the 37 rankings of each tract to a measure of how highly the methods rank it and a measure of how much they disagree about it.
+Two summaries are needed because a tract's typical rank and the spread of its ranks answer different planning questions: whether a place is a priority, and how much that judgement depends on the method used.
+For tract $t$ with ranks $r_{t1}, \dots, r_{tK}$ from the $K =$ `r n_methods` methods, the mean rank $\bar r_t$ measures priority and the standard deviation of the ranks $s_t$ measures disagreement.
+Because rank 1 is the highest priority, the mean rank is reversed so that larger values mean higher priority:
+$$
+P_t = (N + 1) - \bar r_t,
+$$
+where $N$ = `r n_fmt(n_tracts)` is the number of tracts.
+The standard deviation is the usual sample standard deviation across the 37 methods.
+
+```{r tract-summaries}
+# Overall priority (reversed mean rank) and disagreement (sample SD of ranks)
+rank_mean_all <- rowMeans(rank_mat)
+rank_sd_all   <- apply(rank_mat, 1, sd)
+priority      <- (n_tracts + 1) - rank_mean_all
+
+tract_summary <- tibble(GEOID = rownames(rank_mat), rank_mean_all, priority, rank_sd_all)
+```
+
+```{r summary-table, echo=FALSE}
+tract_summary %>%
+  summarise(across(c(priority, rank_sd_all),
+                   list(Min = min, Median = median, Mean = mean, Max = max))) %>%
+  pivot_longer(everything(), names_to = c("Measure", ".value"), names_sep = "_(?=[A-Z])") %>%
+  mutate(Measure = recode(Measure, priority = "Overall priority (reversed mean rank)",
+                          rank_sd_all = "Disagreement (rank standard deviation)")) %>%
+  save_working("rq2_report_summary_table") %>%
+  kable(digits = 1, format.args = list(big.mark = ",")) %>%
+  kable_styling(bootstrap_options = c("striped", "hover", "condensed"), full_width = FALSE)
+```
+
+[Table 2: ]{style="color: #2c82c9; font-weight: bold;"} Overall priority and disagreement across the `r n_fmt(n_tracts)` tracts.
+
+```{r summary-facts, include=FALSE}
+sd_q <- quantile(tract_summary$rank_sd_all, c(0.1, 0.5, 0.9))
+```
+
+Disagreement is substantial for most tracts.
+The median tract's ranks have a standard deviation of `r n_fmt(round(sd_q[[2]]))` places, and the middle 80 percent of tracts range from `r n_fmt(round(sd_q[[1]]))` to `r n_fmt(round(sd_q[[3]]))`, on a ranking of `r n_fmt(n_tracts)` tracts.
+For a typical tract, then, the choice of method moves its rank by several hundred places, which is enough to move it into or out of most plausible intervention budgets.
+
+# 3. Where Are Priority and Disagreement Concentrated?
+
+The question here is whether high priority and high disagreement form coherent geographic patterns or are scattered across the state.
+Mapping the two summaries shows broad patterns, but neighboring tracts tend to resemble each other, so apparent concentrations need a formal test before they are interpreted.
+Local Moran's I (Anselin 1995) compares each tract's value with the average of its neighbors and tests whether the association is stronger than expected under spatial randomness.
+Neighbors are defined by queen contiguity (tracts sharing a border or a corner) with row-standardized weights, the test is the analytical two-sided version, and each tract is labelled by the sign of its standardized value and of its neighbors' average: High–High for a high value surrounded by high values, Low–Low for the reverse, and High–Low or Low–High for outliers.
+Because a test is run for every tract, p-values are adjusted for the false discovery rate (Benjamini & Hochberg 1995), separately for each surface, and clusters are reported at an adjusted p ≤ 0.05.
+With priority reversed, a High–High priority cluster is a group of high-priority tracts; reversing a variable leaves every Local Moran p-value unchanged and only swaps the High–High and Low–Low labels.
+
+```{r lisa-function}
+# Local Moran's I with cluster labels; p-values from the analytical two-sided test
+compute_lisa <- function(sf_data, variable, lw, prefix) {
+  x <- sf_data[[variable]]
+  lisa <- as.data.frame(localmoran(x, lw, zero.policy = TRUE,
+                                  alternative = "two.sided"))
+  stopifnot(ncol(lisa) == 5)
+  names(lisa) <- paste0(prefix, c("_Ii", "_E_Ii", "_Var_Ii", "_Z_Ii", "_p"))
+  z <- as.numeric(scale(x))
+  lag_z <- lag.listw(lw, z, zero.policy = TRUE)
+  no_neighbors <- card(lw$neighbours) == 0
+  p <- lisa[[paste0(prefix, "_p")]]
+  p[no_neighbors] <- NA_real_
+  lisa[[paste0(prefix, "_p")]] <- p
+  lisa[[paste0(prefix, "_p_BH")]] <- p.adjust(p, method = "BH")
+  sf_data %>%
+    bind_cols(lisa) %>%
+    mutate(
+      "{prefix}_value_z" := z,
+      "{prefix}_lag_z" := lag_z,
+      "{prefix}_cluster" := case_when(
+        no_neighbors ~ "No neighbors",
+        is.na(p) | p > 0.05 ~ "Not significant",
+        z > 0 & lag_z > 0 ~ "High-High",
+        z < 0 & lag_z < 0 ~ "Low-Low",
+        z > 0 & lag_z < 0 ~ "High-Low",
+        z < 0 & lag_z > 0 ~ "Low-High",
+        TRUE ~ "Not significant"
+      )
+    )
+}
+
+# Apply the false-discovery-rate threshold to a cluster column
+bh_clusters <- function(sf_data, prefix) {
+  cluster_col <- paste0(prefix, "_cluster")
+  p_bh <- sf_data[[paste0(prefix, "_p_BH")]]
+  original_cluster <- as.character(sf_data[[cluster_col]])
+  sf_data[[paste0(prefix, "_cluster_bh")]] <- case_when(
+    original_cluster == "No neighbors" ~ "No neighbors",
+    is.na(p_bh) | p_bh > 0.05 ~ "Not significant",
+    TRUE ~ original_cluster
+  )
+  sf_data
+}
+```
+
+```{r neighbors-and-clusters}
+# Join the tract summaries to the geometry and build queen-contiguity weights
+rq2_sf <- tract_summary %>%
+  left_join(pa_geom_clean, by = "GEOID") %>%
+  st_as_sf() %>%
+  st_make_valid()
+stopifnot(identical(rq2_sf$GEOID, rownames(rank_mat)), !any(st_is_empty(rq2_sf)))
+
+nb_rq2 <- poly2nb(rq2_sf, queen = TRUE)
+lw_rq2 <- nb2listw(nb_rq2, style = "W", zero.policy = TRUE)
+
+# Local Moran clusters of overall priority and of disagreement
+rq2_sf <- compute_lisa(rq2_sf, "priority", lw_rq2, "priority")
+rq2_sf <- compute_lisa(rq2_sf, "rank_sd_all", lw_rq2, "rank_sd")
+rq2_sf <- bh_clusters(rq2_sf, "priority")
+rq2_sf <- bh_clusters(rq2_sf, "rank_sd")
+```
+
+```{r flip-check, include=FALSE}
+# Check, run silently: reversing the mean rank swaps High-High and Low-Low but changes no p-value
+orig <- compute_lisa(rq2_sf %>% dplyr::select(GEOID, rank_mean_all), "rank_mean_all", lw_rq2, "mean_rank")
+stopifnot(isTRUE(all.equal(orig$mean_rank_p, rq2_sf$priority_p)))
+swap <- c("High-High" = "Low-Low", "Low-Low" = "High-High", "High-Low" = "Low-High",
+          "Low-High" = "High-Low", "Not significant" = "Not significant", "No neighbors" = "No neighbors")
+stopifnot(identical(unname(swap[orig$mean_rank_cluster]), rq2_sf$priority_cluster))
+n_island <- sum(card(nb_rq2) == 0)
+```
+
+**Figure 1** maps the two summaries and their clusters; it is Figure 2 of the paper.
+`r if (n_island > 0) paste(n_island, "tract(s) have no contiguous neighbor and are left unclassified.") else "Every tract has at least one contiguous neighbor."`
+
+```{r paper-figure-2, fig.width = 14, fig.height = 9, dpi = 300}
+panel_theme <- theme(plot.title = element_text(size = 13, face = "bold"),
+                     legend.title = element_text(size = 10),
+                     legend.text = element_text(size = 9),
+                     plot.margin = margin(5, 5, 5, 5))
+
+fig3_a <- ggplot(rq2_sf) +
+  geom_sf(aes(fill = priority), color = NA) +
+  scale_fill_gradientn(colors = map_blues, name = "Priority\n(flipped\nmean rank)",
+                       breaks = c(1, 1000, 2000, 3000, n_tracts)) +
+  theme_void() + labs(title = "Overall priority") + panel_theme
+fig3_b <- ggplot(rq2_sf) +
+  geom_sf(aes(fill = rank_sd_all), color = NA) +
+  scale_fill_gradientn(colors = map_blues, name = "Rank SD") +
+  theme_void() + labs(title = "Methodological disagreement") + panel_theme
+fig3_c <- ggplot(rq2_sf) +
+  geom_sf(aes(fill = factor(priority_cluster_bh, levels = names(lisa_palette))), color = NA) +
+  scale_fill_manual(values = lisa_palette, drop = TRUE, name = "Local Moran\ncluster") +
+  theme_void() + labs(title = "Clusters of overall priority") + panel_theme
+fig3_d <- ggplot(rq2_sf) +
+  geom_sf(aes(fill = factor(rank_sd_cluster_bh, levels = names(lisa_palette))), color = NA) +
+  scale_fill_manual(values = lisa_palette, drop = TRUE, name = "Local Moran\ncluster") +
+  theme_void() + labs(title = "Clusters of methodological disagreement") + panel_theme
+
+fig3 <- cowplot::plot_grid(fig3_a, fig3_b, fig3_c, fig3_d, ncol = 2,
+                           labels = c("(a)", "(b)", "(c)", "(d)"), label_size = 14,
+                           label_fontface = "bold")
+fig3
+
+# Saved under its original file name (paper Figure 2)
+ggsave(file.path(plot_dir, "fig2_rq2_priority_disagreement.svg"), fig3,
+           width = 14, height = 9, dpi = 300, bg = "white")
+```
+
+[Figure 1: ]{style="color: #2c82c9; font-weight: bold;"} Overall priority and methodological disagreement across Pennsylvania census tracts. (a) Overall priority (reversed mean rank; darker = higher priority). (b) Rank standard deviation across the 37 methods (darker = greater disagreement). (c) Local Moran clusters of overall priority (High–High = high-priority cluster). (d) Local Moran clusters of rank standard deviation (High–High = high-disagreement cluster). Clusters use BH-FDR-adjusted p ≤ 0.05. Paper: Figure 2.
+
+```{r cluster-counts, echo=FALSE}
+st <- st_drop_geometry(rq2_sf)
+cluster_levels <- c("High-High", "Low-Low", "High-Low", "Low-High", "Not significant", "No neighbors")
+bind_rows(
+  count(st, cluster = priority_cluster_bh) %>% mutate(surface = "Overall priority"),
+  count(st, cluster = rank_sd_cluster_bh)  %>% mutate(surface = "Disagreement (rank SD)")) %>%
+  mutate(cluster = factor(cluster, levels = cluster_levels)) %>%
+  pivot_wider(names_from = surface, values_from = n, values_fill = 0) %>%
+  arrange(cluster) %>%
+  rename(`Local Moran cluster` = cluster) %>%
+  save_working("rq2_report_cluster_counts") %>%
+  kable(format.args = list(big.mark = ",")) %>%
+  kable_styling(bootstrap_options = c("striped", "hover", "condensed"), full_width = FALSE)
+```
+
+[Table 3: ]{style="color: #2c82c9; font-weight: bold;"} Number of tracts in each Local Moran cluster type (BH-FDR-adjusted p ≤ 0.05).
+
+```{r cluster-facts, include=FALSE}
+n_pr_hh <- sum(st$priority_cluster_bh == "High-High")
+n_pr_ll <- sum(st$priority_cluster_bh == "Low-Low")
+n_sd_hh <- sum(st$rank_sd_cluster_bh == "High-High")
+n_sd_ll <- sum(st$rank_sd_cluster_bh == "Low-Low")
+top_counties <- function(flag, k = 3) {
+  st %>% filter(flag) %>% count(CountyName, sort = TRUE) %>% slice_head(n = k) %>%
+    mutate(txt = paste0(CountyName, " (", n, ")")) %>% pull(txt) %>% paste(collapse = ", ")
+}
+hp_counties <- top_counties(st$priority_cluster_bh == "High-High")
+lp_counties <- top_counties(st$priority_cluster_bh == "Low-Low")
+```
+
+Both surfaces form significant local clusters.
+`r n_fmt(n_pr_hh)` tracts fall in high-priority clusters, most of them in `r hp_counties`, and `r n_fmt(n_pr_ll)` in low-priority clusters, led by `r lp_counties`.
+For disagreement, `r n_fmt(n_sd_hh)` tracts fall in high-disagreement clusters and `r n_fmt(n_sd_ll)` in low-disagreement clusters.
+The two maps differ visibly: high priority concentrates in and around the major urban counties, while the large high-disagreement clusters extend across the northern and central parts of the state.
+Section 4 examines how the two sets of clusters overlap and where the high-disagreement tracts are.
+
+# 4. How Do Priority and Disagreement Relate, and Where?
+
+A tract can be a high priority on average and still be a contested one, and the planning meaning of a high-priority cluster depends on whether the methods agree about it.
+This step asks how often the two kinds of cluster coincide and how the high-disagreement tracts are distributed across counties and land area.
+The comparison is a cross-tabulation of each tract's priority cluster against its disagreement cluster, followed by counts and areas of the high- and low-disagreement clusters by county.
+Area matters as well as count because urban tracts are small: a cluster can contain many tracts yet cover little of the state.
+Tract areas are computed from the polygons on the ellipsoid.
+
+```{r priority-by-disagreement, echo=FALSE}
+pxd <- st %>%
+  count(`Priority cluster` = factor(priority_cluster_bh, levels = cluster_levels),
+        `Disagreement cluster` = factor(rank_sd_cluster_bh, levels = cluster_levels)) %>%
+  pivot_wider(names_from = `Disagreement cluster`, values_from = n, values_fill = 0) %>%
+  arrange(`Priority cluster`)
+pxd %>%
+  save_working("rq2_report_priority_by_disagreement") %>%
+  kable(format.args = list(big.mark = ",")) %>%
+  kable_styling(bootstrap_options = c("striped", "hover", "condensed"), full_width = FALSE) %>%
+  add_header_above(c(" " = 1, "Disagreement (rank SD) cluster" = ncol(pxd) - 1))
+```
+
+[Table 4: ]{style="color: #2c82c9; font-weight: bold;"} Tracts by priority cluster (rows) and disagreement cluster (columns).
+
+```{r county-area}
+# Tract areas (km²) on the ellipsoid
+st$area_km2 <- as.numeric(st_area(rq2_sf)) / 1e6
+
+urban <- c("Philadelphia", "Allegheny")
+hd <- st$rank_sd_cluster_bh == "High-High"
+ld <- st$rank_sd_cluster_bh == "Low-Low"
+
+county_summary <- st %>%
+  filter(hd | ld) %>%
+  mutate(cluster = ifelse(rank_sd_cluster_bh == "High-High", "High disagreement", "Low disagreement"),
+         county_group = ifelse(CountyName %in% urban, CountyName, "Other counties")) %>%
+  group_by(cluster, county_group) %>%
+  summarise(Tracts = n(), `Area (km²)` = sum(area_km2), `Median tract area (km²)` = median(area_km2),
+            .groups = "drop") %>%
+  group_by(cluster) %>%
+  mutate(`Share of tracts` = Tracts / sum(Tracts), `Share of area` = `Area (km²)` / sum(`Area (km²)`)) %>%
+  ungroup()
+```
+
+```{r county-table, echo=FALSE}
+county_summary %>%
+  mutate(county_group = factor(county_group, levels = c(urban, "Other counties"))) %>%
+  arrange(cluster, county_group) %>%
+  rename(Cluster = cluster, `County` = county_group) %>%
+  save_working("rq2_report_county_table") %>%
+  kable(digits = c(0, 0, 0, 0, 2, 3, 3), format.args = list(big.mark = ",")) %>%
+  collapse_rows(columns = 1, valign = "top") %>%
+  kable_styling(bootstrap_options = c("striped", "hover", "condensed"), full_width = FALSE)
+```
+
+[Table 5: ]{style="color: #2c82c9; font-weight: bold;"} High- and low-disagreement clusters by county: number of tracts, total and median tract area, and shares of the cluster's tracts and area.
+
+```{r relation-facts, include=FALSE}
+n_hp_ld   <- sum(st$priority_cluster_bh == "High-High" & ld)
+n_hp_ns   <- sum(st$priority_cluster_bh == "High-High" & st$rank_sd_cluster_bh == "Not significant")
+n_hp_hd   <- sum(st$priority_cluster_bh == "High-High" & hd)
+n_lp_hd   <- sum(st$priority_cluster_bh == "Low-Low" & hd)
+n_hd_nopr <- sum(hd & st$priority_cluster_bh == "Not significant")
+hp_hd_counties <- unique(st$CountyName[st$priority_cluster_bh == "High-High" & hd])
+cs <- function(cl, cg, col) county_summary[[col]][county_summary$cluster == cl & county_summary$county_group == cg]
+hd_urban_n    <- sum(sapply(urban, function(u) cs("High disagreement", u, "Tracts")))
+hd_urban_area <- sum(sapply(urban, function(u) cs("High disagreement", u, "Area (km²)")))
+hd_total_area <- sum(county_summary$`Area (km²)`[county_summary$cluster == "High disagreement"])
+hd_med_urban  <- median(st$area_km2[hd & st$CountyName %in% urban])
+hd_med_other  <- median(st$area_km2[hd & !st$CountyName %in% urban])
+ld_phila      <- cs("Low disagreement", "Philadelphia", "Tracts")
+```
+
+Overall priority and disagreement coincide only partly.
+Of the `r n_fmt(n_pr_hh)` tracts in high-priority clusters, `r n_hp_ld` also belong to low-disagreement clusters and `r n_hp_ns` belong to no significant disagreement cluster, while `r n_hp_hd` tracts, all in `r paste(hp_hd_counties, collapse = " and ")`, belong to both high-priority and high-disagreement clusters.
+Conversely, `r n_hd_nopr` of the `r n_sd_hh` high-disagreement tracts fall outside any significant cluster of overall priority, and `r n_lp_hd` lies in a low-priority cluster.
+By count, `r hd_urban_n` of the high-disagreement tracts (`r pct(hd_urban_n / n_sd_hh)`) are in Philadelphia (`r cs("High disagreement", "Philadelphia", "Tracts")`) and Allegheny (`r cs("High disagreement", "Allegheny", "Tracts")`) counties, but these small urban tracts (median `r f2(hd_med_urban)` km², against `r n_fmt(round(hd_med_other))` km² elsewhere) cover only `r f1(hd_urban_area)` km² of the `r n_fmt(round(hd_total_area))` km² in high-disagreement clusters (`r pct(hd_urban_area / hd_total_area)`).
+Philadelphia also holds `r ld_phila` of the `r n_sd_ll` low-disagreement tracts, so in the urban core high- and low-disagreement clusters sit side by side.
+High average priority is therefore often not matched by agreement among methods, and most of the state's area of high disagreement lies outside the places that the methods jointly rank as priorities, where the choice of method largely decides a tract's relative importance.
+
+# 5. Is Disagreement Constrained by Position in the Ranking?
+
+The rank standard deviation has a ceiling that depends on where a tract sits in the ranking: a tract that every method places near the top, or near the bottom, has little room for its ranks to vary.
+If the ceiling is strong, low disagreement among high- or low-priority tracts may partly be a mathematical consequence of their position rather than evidence that the methods agree.
+To examine this, ranks are converted to percentile ranks
+$$
+q_{tk} = \frac{r_{tk} - 0.5}{N},
+$$
+which lie between 0 (highest priority) and 1 (lowest priority).
+For values in $[0, 1]$ with mean $m$, the standard deviation cannot exceed $\sqrt{m(1 - m)}$ (Bhatia & Davis 2000), so for tract $t$ with mean percentile rank $m_t$ and population standard deviation $\sigma_t$,
+$$
+\sigma_t \le \sqrt{m_t(1 - m_t)}.
+$$
+The population standard deviation is used here because the bound applies to it; with `r n_methods` methods it differs from the sample standard deviation by a constant factor of `r f3(sqrt((n_methods - 1) / n_methods))`.
+
+```{r percentile-ranks}
+# Percentile ranks and the population SD of each tract's percentile ranks
+q_mat  <- (rank_mat - 0.5) / n_tracts
+m_pct  <- rowMeans(q_mat)
+sd_pct <- sqrt(rowMeans((q_mat - m_pct)^2))
+tract_summary <- tract_summary %>% mutate(m_pct = m_pct, sd_pct = sd_pct)
+```
+
+```{r ceiling-plot, fig.width = 7, fig.height = 5, dpi = 300}
+curve_df <- tibble(m = seq(0, 1, length.out = 401), bound = sqrt(m * (1 - m)))
+fig_ceiling <- ggplot(tract_summary, aes(m_pct, sd_pct)) +
+  geom_point(alpha = 1, size = 1.2, color = "#4198AC") +
+  geom_line(data = curve_df, aes(m, bound), color = "#DC6D85", linewidth = 0.9) +
+  labs(x = "Mean percentile rank (0 = highest priority)", y = "SD of percentile ranks") +
+  themeGrid
+fig_ceiling
+ggsave(file.path(plot_dir, "fig_ceiling.svg"), fig_ceiling, width = 7, height = 5, dpi = 300, bg = "white")
+```
+
+[Figure 2: ]{style="color: #2c82c9; font-weight: bold;"} Standard deviation of each tract's percentile ranks against its mean percentile rank. The curve is the Bhatia–Davis maximum, √(m(1 − m)); no tract can lie above it. Paper: Figure S2.
+
+```{r ceiling-facts, include=FALSE}
+cor_sd_m <- cor(tract_summary$sd_pct, abs(tract_summary$m_pct - 0.5), method = "spearman")
+```
+
+The ceiling clearly shapes the disagreement measure.
+Tracts near the top or bottom of the ranking have systematically lower standard deviations, and the Spearman correlation between a tract's standard deviation and the distance of its mean from the middle of the ranking is `r f2(cor_sd_m)`.
+Low measured disagreement among the highest-priority tracts therefore partly reflects their position, which motivates the relative measure in Section 6.
+
+# 6. Relative Disagreement and the Persistence of Clusters
+
+The question is whether the high-disagreement clusters found in Section 3 remain once disagreement is measured relative to its ceiling.
+This matters for the interpretation of RQ2: if the clusters were an artifact of the ceiling, they would not identify places where the methods genuinely disagree.
+**Relative disagreement** divides each tract's standard deviation by its maximum attainable value,
+$$
+R_t = \frac{\sigma_t}{\sqrt{m_t(1 - m_t)}},
+$$
+which runs from 0 (all methods agree) to 1 (the largest disagreement possible at that mean).
+For tracts with a mean below 0.01 or above 0.99 the ceiling approaches zero and $R_t$ becomes unstable, so the mean in the denominator is limited to that range.
+The Local Moran analysis of Section 3 is repeated on $R_t$ with the same weights and settings, and the two sets of high-disagreement clusters are compared by their overlap.
+
+```{r relative-disagreement}
+m_capped   <- pmin(pmax(m_pct, 0.01), 0.99)
+ceiling_sd <- sqrt(m_capped * (1 - m_capped))
+rel_dis    <- sd_pct / ceiling_sd
+
+tract_summary <- tract_summary %>%
+  mutate(ceiling_sd = ceiling_sd, rel_dis = rel_dis, capped = m_pct < 0.01 | m_pct > 0.99)
+rq2_sf <- rq2_sf %>%
+  mutate(m_pct = m_pct, sd_pct = sd_pct, ceiling_sd = ceiling_sd, rel_dis = rel_dis,
+         capped = tract_summary$capped)
+
+# Local Moran clusters of relative disagreement
+rq2_sf <- compute_lisa(rq2_sf, "rel_dis", lw_rq2, "rel_dis")
+rq2_sf <- bh_clusters(rq2_sf, "rel_dis")
+```
+
+```{r relative-checks, include=FALSE}
+# Checks, run silently: the bound holds and relative disagreement lies in [0, 1]
+stopifnot(all(sd_pct <= sqrt(m_pct * (1 - m_pct)) + 1e-12),
+          all(rel_dis >= 0), all(rel_dis <= 1 + 1e-12))
+n_capped <- sum(tract_summary$capped)
+cor_sd_rel <- cor(tract_summary$rank_sd_all, tract_summary$rel_dis, method = "spearman")
+```
+
+```{r compare-clusters}
+st <- st_drop_geometry(rq2_sf)
+sd_hh  <- st$rank_sd_cluster_bh == "High-High"
+rel_hh <- st$rel_dis_cluster_bh == "High-High"
+
+persistence <- tibble(
+  `High-disagreement tracts, rank SD`          = sum(sd_hh),
+  `High-disagreement tracts, relative`         = sum(rel_hh),
+  `In both`                                    = sum(sd_hh & rel_hh),
+  `Share of rank-SD clusters retained`         = mean(rel_hh[sd_hh]),
+  `Share of relative clusters also in rank SD` = mean(sd_hh[rel_hh]),
+  `Jaccard overlap`                            = sum(sd_hh & rel_hh) / sum(sd_hh | rel_hh)
+)
+
+# Tracts that are high priority and high relative disagreement
+n_hp_hrel <- sum(st$priority_cluster_bh == "High-High" & rel_hh)
+hp_hrel_new_phila <- sum(st$priority_cluster_bh == "High-High" & rel_hh & !sd_hh & st$CountyName == "Philadelphia")
+```
+
+```{r paper-tabS7}
+tabS7 <- tibble(
+  Quantity = c("Tracts in high-disagreement clusters, rank SD",
+               "Tracts in high-disagreement clusters, relative disagreement",
+               "Tracts in high-disagreement clusters under both measures",
+               "Share of rank-SD clusters retained under relative disagreement",
+               "Share of relative-disagreement clusters that are also rank-SD clusters",
+               "Jaccard overlap of the two sets",
+               "Tracts in high-priority and high-disagreement clusters, rank SD",
+               "Tracts in high-priority and high-disagreement clusters, relative disagreement"),
+  Value = c(n_fmt(persistence[["High-disagreement tracts, rank SD"]]),
+            n_fmt(persistence[["High-disagreement tracts, relative"]]),
+            n_fmt(persistence[["In both"]]),
+            pct(persistence[["Share of rank-SD clusters retained"]]),
+            pct(persistence[["Share of relative clusters also in rank SD"]]),
+            f2(persistence[["Jaccard overlap"]]),
+            n_fmt(n_hp_hd), n_fmt(n_hp_hrel)))
+
+tabS7_note <- paste0(
+  "High-disagreement clusters are High-High Local Moran clusters (queen contiguity, row-standardized weights, ",
+  "BH-FDR-adjusted p ≤ 0.05) of the rank standard deviation and of relative disagreement (population SD of ",
+  "percentile ranks divided by its Bhatia–Davis maximum). High-priority clusters are High-High clusters of ",
+  "overall priority.")
+save_table(tabS7, "tabS7_rq2_persistence", note = tabS7_note)
+knitr::kable(tabS7) %>% kable_styling(bootstrap_options = c("striped", "hover", "condensed"), full_width = FALSE)
+```
+
+[Table 6: ]{style="color: #2c82c9; font-weight: bold;"} High-disagreement clusters under the rank standard deviation and under relative disagreement. Paper: Table S7.
+
+```{r paper-figS3, fig.width = 7.48, fig.height = 6.7, dpi = 300}
+rq2_sf$hd_compare <- factor(case_when(
+  sd_hh & rel_hh  ~ "High-disagreement under both",
+  sd_hh & !rel_hh ~ "Rank SD only",
+  !sd_hh & rel_hh ~ "Relative disagreement only",
+  TRUE            ~ "Neither"),
+  levels = c("High-disagreement under both", "Rank SD only", "Relative disagreement only", "Neither"))
+
+s_theme <- theme(plot.title = element_text(size = 9, face = "bold"),
+                 legend.title = element_text(size = 7),
+                 legend.text = element_text(size = 7),
+                 legend.key.size = unit(3.5, "mm"),
+                 plot.margin = margin(3, 3, 3, 3))
+
+figS3_a <- ggplot(rq2_sf) +
+  geom_sf(aes(fill = factor(rel_dis_cluster_bh, levels = names(lisa_palette))), color = NA) +
+  scale_fill_manual(values = lisa_palette, drop = TRUE, name = "Local Moran\ncluster") +
+  theme_void() + labs(title = "Clusters of relative disagreement") + s_theme
+figS3_b <- ggplot(rq2_sf) +
+  geom_sf(aes(fill = hd_compare), color = NA) +
+  scale_fill_manual(values = c("High-disagreement under both" = "#ED8D5A",
+                               "Rank SD only" = "#6EA6C3",
+                               "Relative disagreement only" = "#99CFAB",
+                               "Neither" = "#ebebeb"),
+                    drop = FALSE, name = "High-High\ndisagreement") +
+  theme_void() + labs(title = "Persistence of high-disagreement clusters") + s_theme
+
+figS3 <- cowplot::plot_grid(figS3_a, figS3_b, ncol = 1,
+                            labels = c("(a)", "(b)"), label_size = 9, label_fontface = "bold")
+figS3
+
+ggsave(file.path(plot_dir, "figS3_rq2_relative_disagreement_persistence.svg"), figS3,
+           width = 190, height = 170, units = "mm", dpi = 300, bg = "white")
+```
+
+[Figure 3: ]{style="color: #2c82c9; font-weight: bold;"} (a) Local Moran clusters of relative disagreement. (b) High–High disagreement clusters under the rank standard deviation, under relative disagreement, or both. Clusters use BH-FDR-adjusted p ≤ 0.05. Paper: Figure S3.
+
+The high-disagreement clusters are largely unchanged by the adjustment.
+The two measures are closely related across tracts (Spearman correlation `r f2(cor_sd_rel)`; `r if (n_capped == 0) "no tract needed the capped ceiling" else paste(n_capped, "tract(s) needed the capped ceiling")`), `r pct(persistence[["Share of rank-SD clusters retained"]])` of the tracts in rank-SD high-disagreement clusters remain in such clusters under relative disagreement, and the two sets overlap substantially (Jaccard index `r f2(persistence[["Jaccard overlap"]])`).
+The relative measure does, however, add high-disagreement tracts within high-priority areas, mainly in Philadelphia (`r hp_hrel_new_phila` new tracts there), so that the number of tracts in both high-priority and high-disagreement clusters rises from `r n_hp_hd` to `r n_hp_hrel`.
+The geographic pattern of disagreement found in Section 3 is therefore not an artifact of the ceiling, and the ceiling, if anything, hides some of the disagreement about the highest-priority tracts.
+
+# 7. Saved Outputs
+
+All CSV exports go to `data/scratch/tables/`. Only numbered publication tables also go to `results/tables/`. Plot files go to `data/scratch/plots/`.
+Rerunning this file replaces its tables and diagnostic plots. Submitted figures are preserved.
+The tract table is also read by the RQ3 analysis.
+
+```{r save-outputs, class.source = "fold-hide"}
+
+tract_out <- st_drop_geometry(rq2_sf) %>%
+  dplyr::select(GEOID, rank_mean_all, priority, rank_sd_all, m_pct, sd_pct, ceiling_sd, rel_dis, capped,
+                priority_p, priority_p_BH, priority_cluster_bh,
+                rank_sd_p, rank_sd_p_BH, rank_sd_cluster_bh,
+                rel_dis_p, rel_dis_p_BH, rel_dis_cluster_bh)
+
+cluster_counts <- bind_rows(
+  count(st_drop_geometry(rq2_sf), cluster = priority_cluster_bh) %>% mutate(surface = "Priority (flipped mean rank)"),
+  count(st_drop_geometry(rq2_sf), cluster = rank_sd_cluster_bh)  %>% mutate(surface = "Rank SD"),
+  count(st_drop_geometry(rq2_sf), cluster = rel_dis_cluster_bh)  %>% mutate(surface = "Relative disagreement")
+) %>% dplyr::select(surface, cluster, n)
+
+cluster_map <- function(v, title, subtitle) {
+  ggplot(rq2_sf) +
+    geom_sf(aes(fill = .data[[v]]), color = NA) +
+    scale_fill_manual(values = lisa_palette, drop = FALSE, name = "Local Moran cluster") +
+    theme_void() +
+    labs(title = title, subtitle = subtitle) +
+    theme(plot.title = element_text(size = 14, face = "bold"),
+          plot.subtitle = element_text(size = 11, face = "italic"))
+}
+
+write.csv(tract_out,      file.path(out_dir, "rq2_tract_summary.csv"),  row.names = FALSE)
+write.csv(cluster_counts, file.path(out_dir, "rq2_cluster_counts.csv"), row.names = FALSE)
+write.csv(persistence,    file.path(out_dir, "rq2_persistence.csv"),    row.names = FALSE)
+write.csv(county_summary, file.path(out_dir, "rq2_disagreement_by_county.csv"), row.names = FALSE)
+
+ggsave(file.path(plot_dir, "rq2_priority_clusters.png"),
+           cluster_map("priority_cluster_bh", "Local Clusters of Overall Priority",
+                       "High-High = high-priority cluster; BH-FDR-adjusted p ≤ 0.05"),
+           width = 10, height = 4.5, dpi = 300, bg = "white")
+ggsave(file.path(plot_dir, "rq2_relative_disagreement_clusters.png"),
+           cluster_map("rel_dis_cluster_bh", "Local Clusters of Relative Disagreement",
+                       "High-High = high relative-disagreement cluster; BH-FDR-adjusted p ≤ 0.05"),
+           width = 10, height = 4.5, dpi = 300, bg = "white")
+ggsave(file.path(plot_dir, "rq2_ceiling_diagnostic.png"), fig_ceiling,
+           width = 7, height = 5, dpi = 300, bg = "white")
+```
+
+See [the results index](../../results/results_index.csv) for filenames and submission numbering.
+
+# 8. Reproducibility
+
+This is the second of three analyses; it follows `02-rq1.Rmd` and must be run before `04-rq3.Rmd`, which reads `data/scratch/tables/rq2_tract_summary.csv`.
+All three read the same `tract_rankings.csv`, the reference set of rankings for the paper.
+The package versions used for this run are listed below.
+
+```{r session-info, class.source = "fold-hide"}
+sessionInfo()
+```
+
+**References**
+
+Anselin, L. (1995). Local indicators of spatial association—LISA. *Geographical Analysis*, 27(2), 93–115.
+
+Benjamini, Y., & Hochberg, Y. (1995). Controlling the false discovery rate: A practical and powerful approach to multiple testing. *Journal of the Royal Statistical Society: Series B*, 57(1), 289–300.
+
+Bhatia, R., & Davis, C. (2000). A better bound on the variance. *The American Mathematical Monthly*, 107(4), 353–357.
+
+### Declaration of Generative AI and AI-Assisted Technologies
+The author used Anthropic's Claude (Opus 5.5) when developing this analysis.
+A connection to RStudio was used to draft and debug the R code.
+The author subsequently reviewed and edited all of that output and takes full responsibility for the content.
