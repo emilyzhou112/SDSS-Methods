@@ -1,3 +1,3 @@
-# Derived Public Data
+# Derived inputs
 
-Store pre-processed data here if the data is suitable for public redistribution and if the data files are less than `100mb`.
+PA_Winter.csv and PA_Final_Geom.geojson feed the R analyses. The authored method_metadata.csv supplies coding and column order. The methods analysis regenerates tract_rankings.csv.

@@ -1,1 +1,22 @@
 path,name,metadata,description
+derived/public,PA_Final_Geom.geojson,metadata.csv,Study tracts with joined attributes
+derived/public,PA_Winter.csv,"metadata.csv, variables.csv",Winter study matrix with 18 criteria and COPD outcome
+derived/public,method_metadata.csv,metadata.csv,Design coding for 37 methods
+derived/public,tract_rankings.csv,metadata.csv,Priority ranks for 37 methods
+raw/private,PLACES__Local_Data_for_Better_Health__Census_Tract_Data_2024_release_20241201.csv,metadata.csv,National PLACES source snapshot
+raw/private,RetailersData_PA_DE_2024_NJ_2022_updated.csv,metadata.csv,Multi-state tobacco license source
+raw/public,PA_Census_Data.csv,metadata.csv,Demographic proportions and tract WKT
+raw/public,PA_Chronic.csv,metadata.csv,Adult asthma and COPD prevalence
+raw/public,PA_HRB.csv,metadata.csv,Four adult behavioral risk measures
+raw/public/PA_Landcover,Hdensity_landcover_metrics.csv,metadata.csv,Hdensity land cover mask sums
+raw/public/PA_Landcover,Ldensity_landcover.csv,metadata.csv,Ldensity land cover mask sums
+raw/public/PA_Landcover,forest_landcover_metrics.csv,metadata.csv,forest land cover mask sums
+raw/public/PA_Landcover,grasses_landcover.csv,metadata.csv,grasses land cover mask sums
+raw/public/PA_Landcover,water_landcover.csv,metadata.csv,water land cover mask sums
+raw/public/PA_Landcover,wetlands_landcover.csv,metadata.csv,wetlands land cover mask sums
+raw/public/PA_Landsat,evi_winter.csv,metadata.csv,Winter tract mean of EVI
+raw/public/PA_Landsat,lst_winter.csv,metadata.csv,Winter tract mean of LST
+raw/public/PA_Landsat,ndvi_winter.csv,metadata.csv,Winter tract mean of NDVI
+raw/public/PA_Landsat,savi_winter.csv,metadata.csv,Winter tract mean of SAVI
+raw/public,PA_Retailers.csv,metadata.csv,Pennsylvania tobacco license coordinates
+raw/public,PA_Tracts.geojson,metadata.csv,Census tract boundaries

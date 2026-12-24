@@ -1,0 +1,28 @@
+Label,Definition,Type,Role,Minimum,Median,Maximum,Missing after preparation,Zeros
+CountyName,County name,text,Identifier,,,,0,0
+Asthma,Current adult asthma (%),numeric,Unused in ranking,7.7,10.7,16.2,0,0
+TotalPopulation,Population (people),numeric,Unused in ranking,64.0,3687.5,9738.0,0,0
+COP,Adult COPD prevalence (%),numeric,Outcome,1.4,7.9,23.9,0,0
+GEOID,11-digit tract identifier,text,Identifier,,,,0,0
+Smoking,Current smoking (%),numeric,Higher priority with higher values,5.0,16.3,38.2,0,0
+Drinking,Binge drinking (%),numeric,Higher priority with higher values,5.7,18.0,32.8,0,0
+Short_Sleep,Short sleep (%),numeric,Higher priority with higher values,26.6,37.7,56.7,0,0
+Physical_Activity,No leisure-time physical activity (%),numeric,Higher priority with higher values,9.1,24.15,52.5,0,0
+neighbor_avg_density,Sum of adjacent tract license densities (licenses per projected km²),numeric,Higher priority with higher values,0.0021809080536578,5.190757187392445,706.6362179326204,0,0
+minority,Population proportion outside White alone category,numeric,Higher priority with higher values,0.0,0.1325426372772452,1.0,0,3
+aging,Population proportion age 65 and older,numeric,Higher priority with higher values,0.0,0.1895458831200874,1.0,0,7
+disability,Selected B18101 disability counts divided by total population,numeric,Higher priority with higher values,0.0,0.13811452936789775,0.6523517382413088,0,9
+forest_total,Forest mask sum,numeric,Unused in ranking,0.0,696.8843137254901,1061561.1490196085,0,521
+wetland_total,Wetland mask sum,numeric,Higher priority with lower values,0.0,13.996078431372549,37078.19215686274,0,1326
+Hdensity_total,Medium and high intensity development mask sum,numeric,Unused in ranking,31.662745098039217,839.5019607843137,15572.282352941174,0,0
+Ldensity_total,Open and low intensity development mask sum,numeric,Higher priority with higher values,0.0,2206.113725490197,38540.41176470588,0,39
+grasses_total,"Shrub, grass, pasture and crop mask sum",numeric,Higher priority with lower values,0.0,178.33333333333331,162802.09411764707,0,676
+water_total,Open water mask sum,numeric,Higher priority with lower values,0.0,7.458823529411765,33526.85490196077,0,1374
+forest_pct,Forest neighborhood metric divided by forest total,numeric,Higher priority with lower values,0.0,0.2935388643225244,0.9107533279030504,0,787
+Hdensity_pct,Developed neighborhood metric divided by developed total,numeric,Higher priority with higher values,0.0,0.21480046274765513,1.0,0,48
+evi_winter,Enhanced vegetation index,numeric,Higher priority with lower values,-0.5381007693628188,0.185142868473058,0.3926459021754097,0,0
+lst_winter,Land surface temperature (degrees C),numeric,Higher priority with higher values,-9.15217754240306,3.6495096623962664,15.69174578919419,0,1
+ndvi_winter,Normalized difference vegetation index,numeric,Higher priority with lower values,-0.3451962588507296,0.4313068538171736,0.7569929387898413,0,1
+savi_winter,Soil adjusted vegetation index,numeric,Higher priority with lower values,-0.0158941911013089,0.20060444717718307,0.6569715953112647,0,0
+winter_count,Estimated winter count using normalized seasonal weight,numeric,Unused in ranking,0.6949880668257759,86.9453341288783,266.9796658711218,0,0
+winter_rate,Estimated winter percentage of population,numeric,Unused in ranking,0.4343675417661098,2.4510739856801913,7.415274463007162,0,0

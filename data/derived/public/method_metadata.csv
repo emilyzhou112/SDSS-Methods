@@ -1,0 +1,38 @@
+method,label,tradition,x,y,x_conf,y_conf,quadrant,agg,weight,learning_role,compensation,implementation_note
+fuzzy_geom_r,Classic Fuzzy Aggregation,explicit,2,3,moderate,moderate,Q1,Fuzzy,equal,none,partial,Unweighted geometric mean of the 18 membership scores (epsilon 1e-6)
+topsis_critic_r,TOPSIS + CRITIC Weights,explicit,3,1,moderate,moderate,Q1,TOPSIS,critic,none,partial,
+topsis_entropy_r,TOPSIS + Entropy Weights,explicit,3,1,moderate,moderate,Q1,TOPSIS,entropy,none,partial,
+topsis_ew_r,TOPSIS + Equal Weights,explicit,4,2,high,moderate,Q1,TOPSIS,equal,none,partial,
+topsis_mc_mean_r,TOPSIS + MC Weights,explicit,3,1,moderate,moderate,Q1,TOPSIS,mc,none,partial,"Mean rank across 500 Dirichlet(1) weight vectors, seed 123"
+topsis_owa_r,TOPSIS + OWA,explicit,4,1,moderate,moderate,Q1,TOPSIS,owa,none,partial,"Not ordered aggregation: OWA weight vector applied in fixed criterion column order (Smoking 63%, Drinking 23%, Short_Sleep 9%)"
+topsis_paw_r,TOPSIS + Proximity Adjusted,explicit,3,1,moderate,moderate,Q1,TOPSIS,proximity,none,partial,"Score smoothing, not weights or criterion values: 0.7 x equal-weight score + 0.3 x queen-neighbour mean score"
+topsis_sd_r,TOPSIS + SD Weights,explicit,3,1,moderate,moderate,Q1,TOPSIS,sd,none,partial,
+wlc_critic_r,WLC + CRITIC Weights,explicit,2,3,moderate,moderate,Q1,WLC,critic,none,full,
+wlc_entropy_r,WLC + Entropy Weights,explicit,2,3,moderate,moderate,Q1,WLC,entropy,none,full,
+wlc_ew_r,WLC + Equal Weights,explicit,5,5,high,high,Q1,WLC,equal,none,full,
+wlc_mc_mean_r,WLC + MC Weights,explicit,3,3,moderate,moderate,Q1,WLC,mc,none,full,"Mean rank across 500 Dirichlet(1) weight vectors, seed 123"
+wlc_owa_r,WLC + OWA,explicit,3,4,moderate,moderate,Q1,WLC,owa,none,variable,True ordered weighted averaging: weights exp(18..1) applied to each tract's criteria sorted high to low (63% on the highest value); behaves close to an OR/max operator
+wlc_paw_r,WLC + Proximity Adjusted,explicit,3,4,moderate,moderate,Q1,WLC,proximity,none,full,"Score smoothing, not weights or criterion values: 0.7 x equal-weight score + 0.3 x queen-neighbour mean score"
+wlc_sd_r,WLC + SD Weights,explicit,2,3,moderate,moderate,Q1,WLC,sd,none,full,
+gam_r,Generalized Additive Model,predictive,-3,2,moderate,moderate,Q2,additive,learned,full_model,full,Trained on COP and predicted in-sample; ranking rho 0.98 with COP
+lasso_r,LASSO Regression,predictive,-4,2,high,high,Q2,linear,learned,full_model,full,Trained on COP and predicted in-sample; ranking rho 0.97 with COP
+ml_fs_topsis_ew_r,LASSO Selection + TOPSIS,hybrid,-2,1,moderate,moderate,Q2,TOPSIS,equal,selection,partial,"LASSO on COP (lambda.1se, seed 123) selects criteria; equal weights on the selected set (number selected not saved)"
+ml_fs_wlc_ew_r,LASSO Selection + WLC,hybrid,-2,3,moderate,moderate,Q2,WLC,equal,selection,full,"LASSO on COP (lambda.1se, seed 123) selects criteria; equal weights on the selected set (number selected not saved)"
+ml_informed_fuzzy_r,ML Informed Fuzzy Aggregation,hybrid,-2,4,low,low,Q2,Fuzzy,rf_importance,weights,partial,RF importance weights in a weighted geometric mean of the 18 membership scores
+ml_transform_topsis_ew_r,Random Forest Prediction + TOPSIS,hybrid,-3,1,low,moderate,Q2,TOPSIS,equal,prediction_input,partial,"RF-predicted COP (seed 123, in-sample, min-max scaled) added as a 19th criterion; equal weights over 19"
+ml_transform_wlc_ew_r,Random Forest Prediction + WLC,hybrid,-3,3,low,moderate,Q2,WLC,equal,prediction_input,full,"RF-predicted COP (seed 123, in-sample, min-max scaled) added as a 19th criterion; equal weights over 19"
+mlw_rf_topsis_r,Random Forest Weights + TOPSIS,hybrid,-1,0,moderate,moderate,Q2,TOPSIS,rf_importance,weights,partial,"RF permutation importance (type 1, seed 123), negatives set to 0, normalized; on y = 0 boundary, Q2 by rule y >= 0"
+mlw_rf_wlc_r,Random Forest Weights + WLC,hybrid,-1,1,moderate,moderate,Q2,WLC,rf_importance,weights,full,"RF permutation importance (type 1, seed 123), negatives set to 0, normalized"
+spatial_lag_r,Spatial Lag Regression,predictive,-4,1,high,moderate,Q2,linear,learned,full_model,full,SLX: OLS of COP on the 18 criteria plus their queen-neighbour lags; no lagged outcome. Grouped with LASSO as linear
+rf_r,Random Forest,predictive,-5,-2,high,moderate,Q3,tree_ensemble,learned,full_model,learned,Trained on COP and predicted in-sample; ranking rho 0.99 with COP
+svm_r,Support Vector Machine,predictive,-4,-1,high,moderate,Q3,kernel,learned,full_model,learned,Trained on COP and predicted in-sample; ranking rho 0.98 with COP
+xgb_r,XGBoost,predictive,-5,-3,high,moderate,Q3,tree_ensemble,learned,full_model,learned,Trained on COP and predicted in-sample; ranking rho 0.99 with COP
+electre_entropy_r,ELECTRE + Entropy Weights,outranking,3,-3,moderate,moderate,Q4,ELECTRE,entropy,none,none,Simplified concordance (cutoff 0.6) / veto (1 SD) ELECTRE-style net outranking score; direction verified; heavy ties (max tie 23)
+electre_ew_r,ELECTRE + Equal Weights,outranking,4,-2,high,moderate,Q4,ELECTRE,equal,none,none,Simplified concordance (cutoff 0.6) / veto (1 SD) ELECTRE-style net outranking score; direction verified; heavy ties (max tie 23)
+electre_owa_r,ELECTRE + OWA,outranking,4,-3,moderate,moderate,Q4,ELECTRE,owa,none,none,Not ordered aggregation: OWA weight vector applied in fixed criterion column order; simplified concordance/veto ELECTRE; heavy ties
+electre_paw_r,ELECTRE + Proximity Adjusted,outranking,3,-3,moderate,moderate,Q4,ELECTRE,proximity,none,none,"Score smoothing, not weights or criterion values: 0.7 x equal-weight score + 0.3 x queen-neighbour mean score; simplified concordance/veto ELECTRE"
+heuristic_count_r,Heuristic Threshold Count,outranking,5,-1,high,low,Q4,Threshold,equal,none,none,"Count of criteria at or above their 75th percentile, unweighted; 17 distinct values (max tie 615 tracts)"
+promethee_entropy_r,PROMETHEE + Entropy Weights,outranking,3,-2,moderate,moderate,Q4,PROMETHEE,entropy,none,partial,
+promethee_ew_r,PROMETHEE + Equal Weights,outranking,4,-1,high,moderate,Q4,PROMETHEE,equal,none,partial,
+promethee_owa_r,PROMETHEE + OWA,outranking,4,-2,moderate,moderate,Q4,PROMETHEE,owa,none,partial,"Not ordered aggregation: OWA weight vector applied in fixed criterion column order (Smoking 63%, Drinking 23%, Short_Sleep 9%)"
+promethee_paw_r,PROMETHEE + Proximity Adjusted,outranking,3,-2,moderate,moderate,Q4,PROMETHEE,proximity,none,partial,"Score smoothing, not weights or criterion values: 0.7 x equal-weight score + 0.3 x queen-neighbour mean score"
