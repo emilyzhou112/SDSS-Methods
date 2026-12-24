@@ -1,3 +1,3 @@
 # Protocols
-Store any non-computational protocols and research procedures here.
-Document an index of files stored here in [procedures_index.csv](../procedure_index.csv) the root [procedure](../) folder.
+
+This directory is reserved for non-computational research procedures. The authors’ coding of the 37 methods is recorded in [method_metadata.csv](../../data/derived/public/method_metadata.csv). The [RQ1 analysis](../code/02-rq1.Rmd) uses the coordinates and confidence tiers to assess placement uncertainty. No separate protocol file is included.

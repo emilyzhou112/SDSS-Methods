@@ -1,14 +1,10 @@
 # Raw Private Data
 
-Store raw data in this folder as it is collected or downloaded if the data cannot be publicly redistributed. For example, data versioning and sharing my be restricted because of large file sizes, licensing, ethics, privacy, or confidentiality. Best practices are to include code to automate the process of downloading or simulating raw private data in the first step of the methods, or to include instructions here for accessing any private or restricted-access data.
+The optional [vector notebook](../../../procedure/code/00a-VectorData.ipynb) uses two local source snapshots. Git ignores the contents of this directory except for this README. The [public extracts](../public/readme.md) support the complete R workflow and offline winter preparation.
 
 ## Instructions for accessing data
-Include instructions here, e.g., instructions to run the first code script in the `procedure/code` folder, or instructions on how to create or download the data.
 
-*This folder is ignored by Git versioning* with the exception of this `readme.md` file by the following lines in `.gitignore`
+- `PLACES__Local_Data_for_Better_Health__Census_Tract_Data_2024_release_20241201.csv` contains the national CDC PLACES census tract release.
+- `RetailersData_PA_DE_2024_NJ_2022_updated.csv` contains the multi-state tobacco license compilation.
 
-```gitignore
-# Ignore contents of private folder, with the exception of its readme file
-private/**
-!private/readme.md
-```
+The [source metadata](../../metadata/metadata.csv) record their provenance. The notebook saves refreshed extracts separately in `data/scratch/tables`.
