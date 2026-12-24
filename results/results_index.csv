@@ -1,1 +1,16 @@
-﻿path,name,description
+path,name,description
+figures,Figure_1.jpg,Submitted Figure 1. Method-space coordinates by tradition
+figures,Figure_2.jpg,"Submitted Figure 2. Tract priority, disagreement and Local Moran clusters"
+figures,Figure_3.jpg,Submitted Figure 3. Pairwise Jaccard overlap at the top 10%
+figures,Figure_4.jpg,Submitted Figure 4. Within- and between-quadrant overlap by budget
+figures,Figure_S1.jpg,"Submitted Figure S1. Placement uncertainty across 1,000 draws"
+figures,Figure_S2.jpg,Submitted Figure S2. Mean percentile rank and the upper bound on disagreement
+figures,Figure_S3.jpg,Submitted Figure S3. Relative disagreement and cluster persistence
+tables,tab2_rq1_models.csv,Table 2. Three ranking divergence models
+tables,tabS5_rq1_model_S1.csv,Table S5. Quadrant boundary model
+tables,tabS6_rq1_predictor_correlations.csv,Table S6. Correlations among design differences
+tables,tabS7_rq2_persistence.csv,Table S7. Persistence under relative disagreement
+tables,tabS8_rq3_shared_aggregation_overlap.csv,Table S8. Shared aggregation and different weighting schemes
+tables,tabS9_rq3_overlap_summary.csv,Table S9. Jaccard overlap under both tie rules
+tables,tabS10_rq3_selection_counts_panelA.csv,Table S10A. Selection counts across thresholds
+tables,tabS10_rq3_selection_counts_panelB.csv,Table S10B. Top-decile counts by RQ2 cluster group

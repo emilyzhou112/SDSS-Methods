@@ -1,0 +1,5 @@
+"Predictor","Method-space distance","Differs: aggregation rule","Differs: weighting scheme","Differs: role of machine learning"
+"Method-space distance","1.00","","",""
+"Differs: aggregation rule","0.35","1.00","",""
+"Differs: weighting scheme","0.09","-0.07","1.00",""
+"Differs: role of machine learning","0.61","0.08","0.17","1.00"

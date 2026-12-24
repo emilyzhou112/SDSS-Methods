@@ -1,0 +1,5 @@
+"Aggregation rule","Pairs","All pairs: median (range)","Pairs without OWA: median","Pairs with OWA: median"
+"ELECTRE",6,"0.62 (0.48–0.83)","0.68","0.57"
+"PROMETHEE",6,"0.45 (0.22–0.86)","0.64","0.30"
+"TOPSIS",21,"0.70 (0.18–0.89)","0.73","0.27"
+"WLC",21,"0.75 (0.55–0.99)","0.89","0.56"
